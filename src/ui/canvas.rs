@@ -274,7 +274,7 @@ pub(super) fn render_hover(width: u32, height: u32, scale: (f64, f64)) -> Result
 }
 
 /// Marquee pieces at native resolution: a faint fill and 4-on/3-off dashes,
-/// matching the SVG marquee drawn for non-Kitty terminals.
+/// with a translucent fill and dashed border.
 pub(super) fn render_marquee(
     width: u32,
     height: u32,
@@ -526,7 +526,7 @@ pub(super) struct Scene {
 
 impl App {
     pub(super) fn pixel_size(&self) -> (u32, u32) {
-        let cell = self.picker.font_size();
+        let cell = self.physical_cell;
         (
             self.area.width as u32 * cell.0 as u32,
             self.area.height as u32 * cell.1 as u32,
@@ -537,7 +537,7 @@ impl App {
             let (w, h) = self.size();
             let shown = self.displayed_camera();
             let p = shown.world_to_screen(x, y, w, h);
-            let cell = self.picker.font_size();
+            let cell = self.physical_cell;
             let scale = (cell.0 as f64 / self.cell.0, cell.1 as f64 / self.cell.1);
             let side = shown.zoom + 2.;
             graphics::HoverRect {
@@ -1037,21 +1037,11 @@ impl Scene {
                     }
                 }
             }
-            // Kitty draws the pen on its own layer; other protocols bake a
-            // still ring into the frame.
-            if *layer == Layer::All && state.edge_start == Some(v.id) {
-                pen_arc(&mut nodes, (x, y), ring_r, 0., TAU, 0, 0., &accent);
-            }
             if let (false, Some(sprite)) = (decor, sprite) {
                 labels.push((sprite, (lx, ly)));
             }
         }
         let mut scene = String::new();
-        if let Some((x, y)) = state.hover {
-            let p = state.camera.world_to_screen(x, y, w, h);
-            let size = state.camera.zoom;
-            write!(scene, r#"<rect x="{}" y="{}" width="{size}" height="{size}" fill="{accent}" fill-opacity="0.12" stroke="{accent}" stroke-opacity="0.7" stroke-width="1"/>"#, p.0 - size / 2., p.1 - size / 2.).unwrap();
-        }
         write!(
             scene,
             r#"<g stroke="{foreground}" stroke-width="{stroke}" stroke-linecap="round">"#
@@ -1108,11 +1098,6 @@ impl Scene {
                 write!(scene, r#"<rect x="{}" y="{}" width="{}" height="{}" rx="4" fill="none" stroke="{accent}" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>"#, lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1).unwrap();
             }
         }
-        if let Some((a, b)) = state.marquee {
-            let (x, y) = (a.0.min(b.0), a.1.min(b.1));
-            let (rw, rh) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
-            write!(scene, r#"<rect x="{x}" y="{y}" width="{rw}" height="{rh}" fill="{accent}" fill-opacity="0.08" stroke="{accent}" stroke-opacity="0.8" stroke-width="1" stroke-dasharray="4 3"/>"#).unwrap();
-        }
         Ok((document(w, h, &scene), labels))
     }
 }
@@ -1126,11 +1111,12 @@ mod tests {
         app.graph.vertices[0].style = VertexStyle::Circles;
         let other = app.graph.add_vertex(2., 0.);
         app.graph.connect(1, other);
-        let (w, h) = app.pixel_size();
-        let pix = app.scene().render().unwrap();
+        let scene = app.scene();
+        let (w, h) = scene.state.size;
+        let pix = scene.render().unwrap();
         assert_eq!(pix.pixel(1, 1).unwrap().alpha(), 0);
         assert_eq!(pix.pixel(w / 2 - 3, h / 2 + 6).unwrap().alpha(), 0);
-        let decoded = image::load_from_memory(&pix.encode_png().unwrap()).unwrap();
+        let decoded = Pixmap::decode_png(&pix.encode_png().unwrap()).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (w, h));
     }
     #[test]

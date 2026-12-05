@@ -32,11 +32,6 @@ use ratatui::{
     widgets::Paragraph,
     Terminal,
 };
-use ratatui_image::{
-    picker::{Picker, ProtocolType},
-    protocol::StatefulProtocol,
-    StatefulImage,
-};
 use resvg::tiny_skia::Pixmap;
 use std::{
     io::{self, stdout},
@@ -164,9 +159,6 @@ struct CanvasState {
     camera: Camera,
     selection: Selection,
     edge_start: Option<u64>,
-    hover: Option<(f64, f64)>,
-    /// Rubber-band rectangle (two screen-space corners) while dragging one.
-    marquee: Option<((f64, f64), (f64, f64))>,
     /// The edge under the pointer, highlighted faintly.
     hover_edge: Option<Edge>,
     size: (u32, u32),
@@ -273,8 +265,8 @@ struct App {
     toolbar_press: Option<view::ToolbarAction>,
     area: Rect,
     cell: (f64, f64),
-    picker: Picker,
-    kitty: Option<graphics::KittyCanvas>,
+    physical_cell: (u16, u16),
+    kitty: graphics::KittyCanvas,
     renderer: renderer::Renderer,
     dirty: bool,
     scene_dirty: bool,
@@ -286,7 +278,6 @@ struct App {
     decor_state: Option<CanvasState>,
     /// The pen layer the shown pen tiles were drawn from.
     pen_state: Option<CanvasState>,
-    protocol: Option<StatefulProtocol>,
     fit_on_open: bool,
     /// The terminal reports mouse positions in pixels (SGR-Pixels, mode 1016)
     /// rather than cells, so pans and drags move smoothly.
@@ -299,45 +290,37 @@ struct App {
 const STATUS_TTL: Duration = Duration::from_secs(3);
 
 struct TerminalGuard {
-    keyboard_enhanced: bool,
+    canvas_active: bool,
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        if self.keyboard_enhanced {
-            let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+        if self.canvas_active {
+            let _ = execute!(
+                stdout(),
+                PopKeyboardEnhancementFlags,
+                crossterm::terminal::EndSynchronizedUpdate,
+                crossterm::style::Print(graphics::cleanup()),
+                crossterm::style::Print("\x1b[?1016l"),
+                DisableMouseCapture
+            );
+            graphics::shm::unlink_all();
         }
-        let _ = execute!(
-            stdout(),
-            crossterm::terminal::EndSynchronizedUpdate,
-            crossterm::style::Print(graphics::cleanup()),
-            crossterm::style::Print("\x1b[?1016l"),
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        graphics::shm::unlink_all();
+        let _ = execute!(stdout(), LeaveAlternateScreen);
     }
 }
 
 pub fn run() -> Result<()> {
-    canvas::preload_fonts();
     // Query in the alternate screen, before crossterm owns input.
     let mut guard = TerminalGuard {
-        keyboard_enhanced: false,
+        canvas_active: false,
     };
     execute!(stdout(), EnterAlternateScreen)?;
-    let picker =
-        Picker::from_query_stdio().context("could not query terminal graphics capabilities")?;
-    if picker.protocol_type() == ProtocolType::Halfblocks {
-        anyhow::bail!("This terminal did not report a supported graphics protocol. Use a Kitty, iTerm2, or Sixel-compatible terminal.");
-    }
-    let cell = picker.font_size();
-    if cell.0 == 0 || cell.1 == 0 {
-        anyhow::bail!("Terminal did not report a usable cell pixel size");
-    }
     enable_raw_mode()?;
-    let capabilities = mouse::probe(picker.protocol_type() == ProtocolType::Kitty);
+    let capabilities = mouse::probe()?;
+    canvas::preload_fonts();
     let pixel_mouse = capabilities.pixel_mouse;
+    guard.canvas_active = true;
     execute!(
         stdout(),
         EnableMouseCapture,
@@ -347,9 +330,8 @@ pub fn run() -> Result<()> {
                 | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         )
     )?;
-    guard.keyboard_enhanced = true;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut app = App::new(Graph::default(), picker);
+    let mut app = App::new(Graph::default(), capabilities.cell);
     app.pixel_mouse = pixel_mouse;
     if capabilities.shared_memory {
         app.transport = graphics::Transport::SharedMemory;
@@ -368,10 +350,10 @@ pub fn run() -> Result<()> {
 }
 
 impl App {
-    fn new(graph: Graph, picker: Picker) -> Self {
+    fn new(graph: Graph, physical_cell: (u16, u16)) -> Self {
         // Input and geometry use logical units; SVG rendering uses the terminal
         // pixel dimensions separately, so Retina detail is never discarded.
-        let physical = picker.font_size();
+        let physical = physical_cell;
         let scale = (8. / physical.0 as f64)
             .min(16. / physical.1 as f64)
             .min(1.);
@@ -407,8 +389,8 @@ impl App {
             toolbar_press: None,
             area: Rect::default(),
             cell,
-            picker,
-            kitty: (picker.protocol_type() == ProtocolType::Kitty).then(graphics::KittyCanvas::new),
+            physical_cell,
+            kitty: graphics::KittyCanvas::new(),
             renderer: renderer::Renderer::new(),
             dirty: true,
             scene_dirty: true,
@@ -416,7 +398,6 @@ impl App {
             tiles_state: None,
             decor_state: None,
             pen_state: None,
-            protocol: None,
             fit_on_open: true,
             pixel_mouse: false,
             transport: graphics::Transport::Inline,
@@ -430,7 +411,7 @@ mod test_support {
     pub(super) fn app() -> App {
         let mut graph = Graph::default();
         graph.add_vertex(0., 0.);
-        let mut app = App::new(graph, Picker::from_fontsize((8, 16)));
+        let mut app = App::new(graph, (8, 16));
         app.area = Rect::new(0, 2, 80, 21);
         app
     }

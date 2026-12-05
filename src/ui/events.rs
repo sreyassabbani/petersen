@@ -36,11 +36,7 @@ impl App {
                 // partially painted frames on terminals supporting DEC 2026.
                 execute!(stdout(), BeginSynchronizedUpdate)?;
                 let result = terminal.draw(|f| self.draw(f));
-                let image = self
-                    .kitty
-                    .as_mut()
-                    .map(|canvas| canvas.flush(&mut stdout()))
-                    .transpose();
+                let image = self.kitty.flush(&mut stdout());
                 let end = execute!(stdout(), EndSynchronizedUpdate);
                 result?;
                 image?;
@@ -124,7 +120,7 @@ impl App {
             _ => return false,
         }
         self.dirty = true;
-        self.scene_dirty |= !hover_only || self.kitty.is_none();
+        self.scene_dirty |= !hover_only;
         false
     }
 }
@@ -142,11 +138,7 @@ mod tests {
     }
     #[test]
     fn retina_geometry_uses_logical_units_but_image_keeps_native_pixels() {
-        let app = App::new(Graph::default(), {
-            let mut picker = Picker::from_fontsize((19, 42));
-            picker.set_protocol_type(ProtocolType::Kitty);
-            picker
-        });
+        let app = App::new(Graph::default(), (19, 42));
         assert!(app.cell.0 <= 8. && app.cell.1 <= 16.);
         let physical = 19 * 42;
         let logical = app.cell.0 as u32 * app.cell.1 as u32;
@@ -186,9 +178,7 @@ mod tests {
 
     #[test]
     fn kitty_hover_does_not_invalidate_graph_scene_but_edits_do() {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (19, 42));
         app.area = Rect::new(0, 1, 100, 60);
         app.scene_dirty = false;
         app.handle_event(mouse(MouseEventKind::Moved, 40));

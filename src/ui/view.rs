@@ -126,18 +126,15 @@ impl App {
 impl App {
     /// Device pixels per logical pixel.
     pub(super) fn device_scale(&self) -> (f64, f64) {
-        let physical = self.picker.font_size();
+        let physical = self.physical_cell;
         (
             physical.0 as f64 / self.cell.0,
             physical.1 as f64 / self.cell.1,
         )
     }
     /// Device pixels rendered beyond each canvas edge, so a pan of up to half
-    /// this needs no new frame. Only Kitty can crop a placement.
+    /// this needs no new frame.
     fn pan_margin(&self) -> (u32, u32) {
-        if self.kitty.is_none() {
-            return (0, 0);
-        }
         let scale = self.device_scale();
         (
             (PAN_MARGIN * scale.0).round() as u32,
@@ -160,12 +157,11 @@ impl App {
         let scale = self.device_scale();
         let (pw, ph) = self.pixel_size();
         let (w, h) = self.size();
-        let kitty = self.kitty.is_some();
-        // While vertices are dragged or relabeled on Kitty, the frame holds
+        // While vertices are dragged or relabeled, the frame holds
         // the still part and stays the same while the pointer moves or keys
         // are typed; `moving_scene` draws the rest as tiles.
         let (mut graph, layer) = match self.moving() {
-            Some((ids, still)) if kitty => {
+            Some((ids, still)) => {
                 let cuts =
                     canvas::cut_edges(&self.preview_graph(), &ids, self.camera, self.size(), scale);
                 (still, Layer::Still(ids, cuts))
@@ -174,8 +170,8 @@ impl App {
         };
         // An edge the pen is unrolling into is drawn by the pen layer until
         // the animation ends; then this frame gets it.
-        let hide_edge = match (kitty, &layer, self.unroll) {
-            (true, Layer::All, Some((a, b, _))) => graph
+        let hide_edge = match (&layer, self.unroll) {
+            (Layer::All, Some((a, b, _))) => graph
                 .edges
                 .iter()
                 .find(|e| (e.a, e.b) == (a, b) || (e.a, e.b) == (b, a))
@@ -190,19 +186,9 @@ impl App {
             state: CanvasState {
                 graph,
                 camera: self.camera,
-                // Kitty draws selection, the pen ring and the hovered edge as
-                // decor tiles over the frame, so clicks do not redraw it.
-                selection: if kitty {
-                    Selection::default()
-                } else {
-                    self.selection.clone()
-                },
-                edge_start: if kitty { None } else { self.edge_start },
-                // Kitty shows the marquee as cropped overlay placements.
-                marquee: if kitty { None } else { self.marquee() },
-                // Kitty presents hover separately; fallback protocols bake it in.
-                hover: if kitty { None } else { self.hover },
-                hover_edge: if kitty { None } else { self.hover_edge },
+                selection: Selection::default(),
+                edge_start: None,
+                hover_edge: None,
                 size: (pw + 2 * margin.0, ph + 2 * margin.1),
                 layer,
                 spin: 0,
@@ -242,8 +228,6 @@ impl App {
                 camera: self.camera,
                 selection: self.selection.clone(),
                 edge_start: None,
-                marquee: None,
-                hover: None,
                 hover_edge: None,
                 size: self.pixel_size(),
                 layer,
@@ -259,7 +243,7 @@ impl App {
     /// the vertices being dragged or relabeled with their edges, and other
     /// edges crossing their marks. Tiles stay until a full frame arrives.
     fn moving_scene(&self) -> Option<canvas::Scene> {
-        let canvas = self.kitty.as_ref()?;
+        let canvas = &self.kitty;
         if canvas.frame_omits().is_empty() {
             return None;
         }
@@ -277,7 +261,7 @@ impl App {
     /// when there are none, without a frame, or while moving tiles are up
     /// (they carry the selection's colors themselves).
     fn decor_scene(&self) -> Option<canvas::Scene> {
-        let canvas = self.kitty.as_ref()?;
+        let canvas = &self.kitty;
         if !canvas.frame_omits().is_empty() || canvas.shown_camera(self.device_scale()).is_none() {
             return None;
         }
@@ -294,7 +278,7 @@ impl App {
     /// the shown frame still leaves out, drawn behind the frame with its
     /// camera. `None` without a frame or while moving tiles are up.
     fn pen_scene(&self) -> Option<canvas::Scene> {
-        let canvas = self.kitty.as_ref()?;
+        let canvas = &self.kitty;
         if !canvas.frame_omits().is_empty() || canvas.shown_camera(self.device_scale()).is_none() {
             return None;
         }
@@ -333,7 +317,7 @@ impl App {
         // A long sleep while resting must not jump the ring on waking.
         let dt = now.duration_since(self.spin_at).as_secs_f64().min(0.1);
         self.spin_at = now;
-        if self.edge_start.is_none() || self.kitty.is_none() {
+        if self.edge_start.is_none() {
             self.spin_ramp = 0.;
             return;
         }
@@ -355,9 +339,7 @@ impl App {
 
     /// The pen ring is turning, or about to.
     fn spinning(&self) -> bool {
-        self.kitty.is_some()
-            && self.edge_start.is_some()
-            && (self.spin_ramp > 0. || self.last_input.elapsed() < SPIN_IDLE)
+        self.edge_start.is_some() && (self.spin_ramp > 0. || self.last_input.elapsed() < SPIN_IDLE)
     }
 
     /// Advance animations; true if one needs a redraw now. An unroll that
@@ -365,15 +347,11 @@ impl App {
     pub(super) fn animate(&mut self) -> bool {
         self.advance_spin();
         if let Some((.., at)) = self.unroll {
-            if self.kitty.is_none() {
+            if at.elapsed() >= UNROLL {
                 self.unroll = None;
-            } else {
-                if at.elapsed() >= UNROLL {
-                    self.unroll = None;
-                    self.scene_dirty = true;
-                }
-                return true;
+                self.scene_dirty = true;
             }
+            return true;
         }
         self.spinning()
             && self
@@ -397,8 +375,7 @@ impl App {
     /// clicks and overlays then follow what is visible.
     pub(super) fn displayed_camera(&self) -> Camera {
         self.kitty
-            .as_ref()
-            .and_then(|c| c.shown_camera(self.device_scale()))
+            .shown_camera(self.device_scale())
             .unwrap_or(self.camera)
     }
 
@@ -406,9 +383,6 @@ impl App {
     /// frame leaves it out. Afterwards the tiles stay until the full frame
     /// replaces them, so the vertices never blink out.
     fn stage_tiles(&mut self) {
-        if self.kitty.is_none() {
-            return;
-        }
         let scene = self.moving_scene();
         let state = scene.as_ref().map(|s| s.state.clone());
         if state == self.tiles_state {
@@ -422,10 +396,8 @@ impl App {
             Some(Ok(layer)) => layer,
             None => None,
         };
-        let physical = self.picker.font_size();
-        if let Some(canvas) = &mut self.kitty {
-            canvas.stage_tiles(layer, self.area, physical);
-        }
+        let physical = self.physical_cell;
+        self.kitty.stage_tiles(layer, self.area, physical);
         self.tiles_state = state;
     }
 
@@ -445,10 +417,8 @@ impl App {
             Some(Ok(layer)) => layer,
             None => None,
         };
-        let physical = self.picker.font_size();
-        if let Some(canvas) = &mut self.kitty {
-            canvas.stage_decor(layer, self.area, physical);
-        }
+        let physical = self.physical_cell;
+        self.kitty.stage_decor(layer, self.area, physical);
         self.decor_state = state;
     }
 
@@ -468,10 +438,8 @@ impl App {
             Some(Ok(layer)) => layer,
             None => None,
         };
-        let physical = self.picker.font_size();
-        if let Some(canvas) = &mut self.kitty {
-            canvas.stage_pen(layer, self.area, physical);
-        }
+        let physical = self.physical_cell;
+        self.kitty.stage_pen(layer, self.area, physical);
         self.pen_state = state;
     }
 
@@ -510,7 +478,7 @@ impl App {
     fn marquee_bounds(&self) -> Option<graphics::MarqueeRect> {
         let (a, b) = self.marquee()?;
         let (w, h) = self.size();
-        let physical = self.picker.font_size();
+        let physical = self.physical_cell;
         let scale = (
             physical.0 as f64 / self.cell.0,
             physical.1 as f64 / self.cell.1,
@@ -536,9 +504,7 @@ impl App {
             self.decor_state = None;
             self.pen_state = None;
             let _ = self.renderer.take();
-            if let Some(canvas) = &mut self.kitty {
-                canvas.hide();
-            }
+            self.kitty.hide();
             return;
         }
         let header = if let Some(label) = &self.editing {
@@ -613,21 +579,15 @@ impl App {
             });
             if stale {
                 self.canvas_state = Some(scene.state.clone());
-                let transport = self.kitty.as_ref().map(|_| self.transport);
-                self.renderer.submit(scene, self.area, transport);
+                self.renderer.submit(scene, self.area, self.transport);
             }
             self.scene_dirty = false;
         }
         // A pre-resize image must not be placed over the new viewport.
         if let Some((_, result)) = self.renderer.take().filter(|(area, _)| *area == self.area) {
             match result {
-                Ok(renderer::Frame::Kitty(frame)) => {
-                    if let Some(canvas) = &mut self.kitty {
-                        canvas.stage_frame(frame);
-                    }
-                }
-                Ok(renderer::Frame::Image(image)) => {
-                    self.protocol = Some(self.picker.new_resize_protocol(image));
+                Ok(frame) => {
+                    self.kitty.stage_frame(frame);
                 }
                 Err(error) => {
                     self.say(format!("Render failed: {error:#}"));
@@ -636,24 +596,26 @@ impl App {
         }
         let hover = self.hover_bounds();
         let marquee = self.marquee_bounds();
-        let physical = self.picker.font_size();
+        let physical = self.physical_cell;
         let scale = (
             physical.0 as f64 / self.cell.0,
             physical.1 as f64 / self.cell.1,
         );
         let mut overlay_error = None;
-        if let Some(canvas) = &mut self.kitty {
-            canvas.stage_view(self.camera, scale, self.area, physical);
-            if let Err(error) = canvas.stage_hover(hover, self.area, physical, |w, h| {
-                canvas::render_hover(w, h, scale)
-            }) {
-                overlay_error = Some(format!("Hover failed: {error:#}"));
-            }
-            if let Err(error) = canvas.stage_marquee(marquee, self.area, physical, |w, h| {
+        self.kitty
+            .stage_view(self.camera, scale, self.area, physical);
+        if let Err(error) = self.kitty.stage_hover(hover, self.area, physical, |w, h| {
+            canvas::render_hover(w, h, scale)
+        }) {
+            overlay_error = Some(format!("Hover failed: {error:#}"));
+        }
+        if let Err(error) = self
+            .kitty
+            .stage_marquee(marquee, self.area, physical, |w, h| {
                 canvas::render_marquee(w, h, scale)
-            }) {
-                overlay_error = Some(format!("Selection overlay failed: {error:#}"));
-            }
+            })
+        {
+            overlay_error = Some(format!("Selection overlay failed: {error:#}"));
         }
         // After the frame is placed: tiles and decor follow its crop.
         self.stage_tiles();
@@ -661,9 +623,6 @@ impl App {
         self.stage_pen();
         if let Some(message) = overlay_error {
             self.say(message);
-        }
-        if let Some(protocol) = &mut self.protocol {
-            f.render_stateful_widget(StatefulImage::default(), self.area, protocol);
         }
         // Operation results, or a hint while the editor waits for something
         // specific. No permanent instruction row.
@@ -747,9 +706,7 @@ mod tests {
     }
     #[test]
     fn pans_within_the_margin_crop_the_last_frame_instead_of_rendering() {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (19, 42));
         let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
         app.graph.add_vertex(0., 0.);
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -779,9 +736,7 @@ mod tests {
     }
     #[test]
     fn typing_a_label_on_kitty_redraws_tiles_not_the_frame() {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (19, 42));
         app.area = Rect::new(0, 1, 100, 59);
         app.graph.add_vertex(0., 0.);
         app.selection = Selection::vertex(1);
@@ -791,31 +746,23 @@ mod tests {
         app.key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.scene().state == frame, "keystrokes keep the frame");
         // Once that frame is up, tiles draw the typed label.
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: vec![1],
-                cuts: Vec::new(),
-                hides: None,
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: vec![1],
+            cuts: Vec::new(),
+            hides: None,
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         let tiles = app.moving_scene().unwrap();
         assert_eq!(tiles.state.graph.vertices[0].label, "1x");
     }
     #[test]
     fn selection_and_pen_show_as_small_decor_tiles_over_the_frame() {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (19, 42));
         app.area = Rect::new(0, 1, 100, 59);
         app.graph.add_vertex(0., 0.);
         let b = app.graph.add_vertex(3., 0.);
@@ -824,23 +771,17 @@ mod tests {
         // No decor without a frame on screen to line up with.
         app.selection = Selection::vertex(b);
         assert!(app.decor_scene().is_none());
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: Vec::new(),
-                cuts: Vec::new(),
-                hides: None,
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: Vec::new(),
+            cuts: Vec::new(),
+            hides: None,
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         // A selected plain (labeled) vertex shows a box; the pen a ring.
         let (pix, _) = app
             .decor_scene()
@@ -870,27 +811,19 @@ mod tests {
     }
     /// A Kitty app with a frame on screen for the current camera.
     fn kitty_with_frame(graph: Graph) -> App {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(graph, picker);
+        let mut app = App::new(graph, (19, 42));
         app.area = Rect::new(0, 1, 100, 59);
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: Vec::new(),
-                cuts: Vec::new(),
-                hides: None,
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: Vec::new(),
+            cuts: Vec::new(),
+            hides: None,
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         app
     }
     #[test]
@@ -933,23 +866,17 @@ mod tests {
             "the still graph keeps it; the layer skips it"
         );
         // Once that frame is up, the tiles draw the label and the cut edge.
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: vec![label],
-                cuts: vec![edge],
-                hides: None,
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: vec![label],
+            cuts: vec![edge],
+            hides: None,
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         let tiles = app.moving_scene().unwrap().state;
         assert_eq!(tiles.layer, Layer::Moving(vec![label], vec![edge]));
     }
@@ -960,23 +887,17 @@ mod tests {
         let second = graph.add_vertex(3., 0.);
         let mut app = kitty_with_frame(graph);
         // The frame on screen still omits the first group, just released.
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: vec![first],
-                cuts: Vec::new(),
-                hides: None,
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: vec![first],
+            cuts: Vec::new(),
+            hides: None,
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         let original = app.graph.clone();
         app.graph.vertex_mut(second).unwrap().x = 4.;
         app.drag = Some(Drag::Vertices {
@@ -1047,23 +968,17 @@ mod tests {
         assert_eq!(app.scene().state.graph.edges.len(), 1);
         // Until that frame arrives, the pen layer keeps drawing the edge.
         let edge = app.graph.edges[0];
-        let (camera, scale, area, cell) = (
-            app.camera,
-            app.device_scale(),
-            app.area,
-            app.picker.font_size(),
-        );
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera,
-                margin: (0, 0),
-                omits: Vec::new(),
-                cuts: Vec::new(),
-                hides: Some(edge),
-            });
-            canvas.stage_view(camera, scale, area, cell);
-        }
+        let (camera, scale, area, cell) =
+            (app.camera, app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera,
+            margin: (0, 0),
+            omits: Vec::new(),
+            cuts: Vec::new(),
+            hides: Some(edge),
+        });
+        app.kitty.stage_view(camera, scale, area, cell);
         assert_eq!(app.pen_scene().unwrap().state.hide_edge, Some(edge));
         // A double-click takes the edge back, and the animation with it.
         app.edge_start = Some(1);
@@ -1109,9 +1024,7 @@ mod tests {
     }
     #[test]
     fn canvas_fills_pane_below_single_row_on_open_resize_and_selection() {
-        let mut picker = Picker::from_fontsize((19, 42));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (19, 42));
         let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.area, Rect::new(0, 1, 100, 59));
@@ -1131,7 +1044,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut sequence = Vec::new();
-        app.kitty.as_mut().unwrap().flush(&mut sequence).unwrap();
+        app.kitty.flush(&mut sequence).unwrap();
         let sequence = String::from_utf8(sequence).unwrap();
         // The frame carries a 64 logical px (168 device px) pan margin per
         // side; the placement crops the 80x29-cell canvas out of its middle.

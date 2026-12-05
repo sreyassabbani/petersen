@@ -1044,9 +1044,9 @@ mod tests {
         // Dragging a box over empty canvas selects 1, b and their edge; no vertex is added.
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 36, 10);
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 56, 14);
-        assert!(app.scene().state.marquee.is_some());
+        assert!(matches!(app.drag, Some(Drag::Marquee { .. })));
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 56, 14);
-        assert!(app.scene().state.marquee.is_none());
+        assert!(app.drag.is_none());
         assert_eq!(sorted(app.selection.vertices.clone()), vec![1, b]);
         assert_eq!(app.selection.edges, vec![Edge { a: 1, b }]);
         assert_eq!(app.graph.vertices.len(), 3);
@@ -1557,24 +1557,20 @@ mod tests {
     }
     #[test]
     fn clicks_act_on_the_zoom_on_screen_until_the_new_frame_arrives() {
-        let mut picker = Picker::from_fontsize((8, 16));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (8, 16));
         app.graph.add_vertex(0., 0.);
         app.area = Rect::new(0, 1, 80, 23);
         let shown = app.camera;
-        let (scale, area, cell) = (app.device_scale(), app.area, app.picker.font_size());
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(graphics::KittyFrame {
-                upload: String::new(),
-                camera: shown,
-                margin: (0, 0),
-                omits: Vec::new(),
-                cuts: Vec::new(),
-                hides: None,
-            });
-            canvas.stage_view(shown, scale, area, cell);
-        }
+        let (scale, area, cell) = (app.device_scale(), app.area, app.physical_cell);
+        app.kitty.stage_frame(graphics::KittyFrame {
+            upload: String::new(),
+            camera: shown,
+            margin: (0, 0),
+            omits: Vec::new(),
+            cuts: Vec::new(),
+            hides: None,
+        });
+        app.kitty.stage_view(shown, scale, area, cell);
         app.camera.zoom *= 2.;
         assert_eq!(app.displayed_camera(), shown);
         // Where vertex 1 is drawn on screen, not where the new zoom puts it.
@@ -1594,13 +1590,11 @@ mod tests {
     }
     #[test]
     fn a_click_keeps_the_view_its_press_saw_when_a_frame_lands_between() {
-        let mut picker = Picker::from_fontsize((8, 16));
-        picker.set_protocol_type(ProtocolType::Kitty);
-        let mut app = App::new(Graph::default(), picker);
+        let mut app = App::new(Graph::default(), (8, 16));
         app.graph.add_vertex(3., 2.);
         app.area = Rect::new(0, 1, 80, 23);
         let shown = app.camera;
-        let (scale, area, cell) = (app.device_scale(), app.area, app.picker.font_size());
+        let (scale, area, cell) = (app.device_scale(), app.area, app.physical_cell);
         let frame = |camera| graphics::KittyFrame {
             upload: String::new(),
             camera,
@@ -1609,10 +1603,8 @@ mod tests {
             cuts: Vec::new(),
             hides: None,
         };
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(frame(shown));
-            canvas.stage_view(shown, scale, area, cell);
-        }
+        app.kitty.stage_frame(frame(shown));
+        app.kitty.stage_view(shown, scale, area, cell);
         app.camera.zoom *= 3.;
         let (w, h) = app.size();
         let on_screen = shown.world_to_screen(3., 2., w, h);
@@ -1624,10 +1616,8 @@ mod tests {
         // The zoomed frame arrives between press and release; at that zoom
         // the pointer is no longer over vertex 1.
         let zoomed = app.camera;
-        if let Some(canvas) = &mut app.kitty {
-            canvas.stage_frame(frame(zoomed));
-            canvas.stage_view(zoomed, scale, area, cell);
-        }
+        app.kitty.stage_frame(frame(zoomed));
+        app.kitty.stage_view(zoomed, scale, area, cell);
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), col, row);
         assert_eq!(
             app.edge_start,

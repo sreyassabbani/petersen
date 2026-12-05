@@ -37,7 +37,7 @@ labels (no SVG masks); grid dots are blended from small antialiased sprites. Ren
 reduced-resolution preview or implement a font renderer. Kitty terminals receive
 zlib-compressed raw RGBA (`f=32,o=z`) placed in explicit cell rectangles.
 Preserve alpha, including node interiors that edges stop short of. Keep the small transport adapter isolated
-in `ui/graphics.rs`; other protocols retain the ratatui-image fallback.
+in `ui/graphics.rs`.
 
 Keep expensive rendering and Kitty encoding on a single background worker.
 Allow one active scene, one replaceable pending scene, and one latest completed
@@ -49,7 +49,7 @@ per scene, giving expected O(V + E) construction rather than O(V * E) scans.
 Separate Kitty hover from graph rendering: describe its small SVG with resvg,
 upload it once per size, then move the same placement with pixel offsets and
 viewport cropping. Ordinary hover must not traverse/clone the graph or encode
-a full canvas. Other protocols retain the worker-based full-frame fallback.
+a full canvas.
 
 Coalesce only adjacent motion events, preserving presses/releases/scrolls/keys.
 Measure the 8 ms redraw interval from frame start, without an extra delay after
@@ -71,7 +71,7 @@ Preserve isolated vertices, positions, styles, Unicode and literal labels.
 Compile exports through the bundled helper, including mixed/uniform styles in
 normal and blue text.
 
-Follow the module boundaries in README.md. Run `cargo test`, covering
+Follow the module boundaries in docs/internals.md. Run `cargo test`, covering
 full-pane sizing/resize, transparency, protocol framing, graph invariants,
 gesture history/cancellation and compilation in normal and blue text.
 Interactive behavior is tested by hand; automated tests do not touch the

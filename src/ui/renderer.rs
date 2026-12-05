@@ -3,24 +3,19 @@
 //! Completed frames stay available during continuous gestures; pending work is
 //! replaced by the latest scene, so slow rendering cannot build an input backlog.
 use super::*;
+use graphics::{KittyFrame, Transport};
 use std::sync::{Arc, Condvar, Mutex};
-
-pub(super) enum Frame {
-    Kitty(graphics::KittyFrame),
-    Image(image::DynamicImage),
-}
 
 struct Job {
     scene: canvas::Scene,
     area: Rect,
-    /// Kitty transport; `None` for other graphics protocols.
-    kitty: Option<graphics::Transport>,
+    transport: Transport,
 }
 
 #[derive(Default)]
 struct Mailbox {
     next: Option<Job>,
-    completed: Option<(Rect, Result<Frame>)>,
+    completed: Option<(Rect, Result<KittyFrame>)>,
     working: bool,
     stopped: bool,
 }
@@ -34,7 +29,7 @@ impl Renderer {
         Self::start(render)
     }
 
-    fn start(mut render: impl FnMut(&Job) -> Result<Frame> + Send + 'static) -> Self {
+    fn start(mut render: impl FnMut(&Job) -> Result<KittyFrame> + Send + 'static) -> Self {
         let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -66,14 +61,13 @@ impl Renderer {
         Self { shared }
     }
 
-    pub(super) fn submit(
-        &self,
-        scene: canvas::Scene,
-        area: Rect,
-        kitty: Option<graphics::Transport>,
-    ) {
+    pub(super) fn submit(&self, scene: canvas::Scene, area: Rect, transport: Transport) {
         let mut mailbox = self.shared.0.lock().unwrap();
-        mailbox.next = Some(Job { scene, area, kitty });
+        mailbox.next = Some(Job {
+            scene,
+            area,
+            transport,
+        });
         self.shared.1.notify_one();
     }
     pub(super) fn ready(&self) -> bool {
@@ -85,7 +79,7 @@ impl Renderer {
         // check and this check. Never block indefinitely waiting for input then.
         mailbox.working || mailbox.next.is_some() || mailbox.completed.is_some()
     }
-    pub(super) fn take(&self) -> Option<(Rect, Result<Frame>)> {
+    pub(super) fn take(&self) -> Option<(Rect, Result<KittyFrame>)> {
         self.shared.0.lock().unwrap().completed.take()
     }
 }
@@ -99,30 +93,22 @@ impl Drop for Renderer {
     }
 }
 
-fn render(job: &Job) -> Result<Frame> {
+fn render(job: &Job) -> Result<KittyFrame> {
     let pix = job.scene.render()?;
-    if let Some(transport) = job.kitty {
-        Ok(Frame::Kitty(graphics::KittyFrame {
-            upload: graphics::encode_frame(pix, transport, graphics::is_tmux())?,
-            camera: job.scene.state.camera,
-            margin: job.scene.margin,
-            omits: match &job.scene.state.layer {
-                Layer::Still(ids, _) => ids.clone(),
-                _ => Vec::new(),
-            },
-            cuts: match &job.scene.state.layer {
-                Layer::Still(_, cuts) => cuts.clone(),
-                _ => Vec::new(),
-            },
-            hides: job.scene.state.hide_edge,
-        }))
-    } else {
-        let (width, height) = (pix.width(), pix.height());
-        let rgba = graphics::unpremultiply(pix);
-        let image =
-            image::RgbaImage::from_raw(width, height, rgba).context("canvas pixel buffer")?;
-        Ok(Frame::Image(image.into()))
-    }
+    Ok(KittyFrame {
+        upload: graphics::encode_frame(pix, job.transport, graphics::is_tmux())?,
+        camera: job.scene.state.camera,
+        margin: job.scene.margin,
+        omits: match &job.scene.state.layer {
+            Layer::Still(ids, _) => ids.clone(),
+            _ => Vec::new(),
+        },
+        cuts: match &job.scene.state.layer {
+            Layer::Still(_, cuts) => cuts.clone(),
+            _ => Vec::new(),
+        },
+        hides: job.scene.state.hide_edge,
+    })
 }
 
 #[cfg(test)]
@@ -138,20 +124,20 @@ mod tests {
             let id = job.scene.state.graph.next_id;
             started_tx.send(id).unwrap();
             release_rx.recv().unwrap();
-            Ok(Frame::Kitty(graphics::KittyFrame {
+            Ok(KittyFrame {
                 upload: id.to_string(),
                 camera: job.scene.state.camera,
                 margin: (0, 0),
                 omits: Vec::new(),
                 cuts: Vec::new(),
                 hides: None,
-            }))
+            })
         });
         let app = super::super::test_support::app();
         let submit = |id| {
             let mut scene = app.scene();
             scene.state.graph.next_id = id;
-            renderer.submit(scene, app.area, Some(graphics::Transport::Inline));
+            renderer.submit(scene, app.area, Transport::Inline);
         };
         submit(1);
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
@@ -162,7 +148,7 @@ mod tests {
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
         // Continuous input must not starve presentation of completed frames.
         let (_, frame) = renderer.take().unwrap();
-        assert!(matches!(frame.unwrap(), Frame::Kitty(f) if f.upload == "1"));
+        assert_eq!(frame.unwrap().upload, "1");
         assert!(renderer.busy());
         release_tx.send(()).unwrap();
         let mailbox = renderer.shared.0.lock().unwrap();
@@ -178,7 +164,7 @@ mod tests {
             "completed frames must prevent a blocking input wait"
         );
         let (_, frame) = renderer.take().unwrap();
-        assert!(matches!(frame.unwrap(), Frame::Kitty(f) if f.upload == "3"));
+        assert_eq!(frame.unwrap().upload, "3");
         assert!(!renderer.busy());
     }
 }

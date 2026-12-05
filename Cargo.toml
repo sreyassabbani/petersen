@@ -8,9 +8,7 @@ repository = "https://github.com/sreyassabbani/petersen"
 [dependencies]
 anyhow = "1"
 crossterm = "0.28"
-image = { version = "0.25", default-features = false, features = ["png"] }
 ratatui = "0.29"
-ratatui-image = { version = "4.2", default-features = false, features = ["crossterm"] }
 base64 = "0.21"
 fdeflate = "0.3"
 miniz_oxide = "0.8"

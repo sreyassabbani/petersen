@@ -19,7 +19,7 @@ pub(super) fn is_tmux() -> bool {
     std::env::var_os("TMUX").is_some()
         || std::env::var("TERM").is_ok_and(|s| s.starts_with("tmux") || s.starts_with("screen"))
 }
-fn passthrough(sequence: &str, tmux: bool) -> String {
+pub(super) fn passthrough(sequence: &str, tmux: bool) -> String {
     if tmux {
         format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
     } else {

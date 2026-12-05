@@ -26,11 +26,10 @@ inline. Each frame is rendered 64 px larger than the canvas on every side, so
 panning only moves the crop window (a ~150-byte command). A new frame is
 rendered once a pan passes half that margin.
 
-**Hover.** On Kitty terminals, the hover marker is a separate image behind the
-graph, so moving it sends only a placement command. Other protocols draw
-hover into each frame through the ratatui-image fallback.
+**Hover.** The hover marker is a separate image behind the graph, so moving
+it sends only a placement command.
 
-**Dragging and typing labels.** On Kitty terminals, once vertices start
+**Dragging and typing labels.** Once vertices start
 moving (or their label is being typed), the frame is redrawn once without
 them and their edges. That part is drawn into 64 px tiles over it, and each
 pointer move or keystroke resends only the tiles whose pixels changed, so a
@@ -43,7 +42,7 @@ The tiles draw only what the frame on screen leaves out, so a group that
 starts moving while an older partial frame is up waits a frame rather than
 showing twice.
 
-**Decorations.** On Kitty the frame never shows selection, the pen ring or
+**Decorations.** The main frame leaves out selection, the pen ring and
 the hovered edge. Selection and the hovered edge are a second tile set (`Layer::Decor`) drawn over it
 on the input thread, so clicks that only select or move the pen send no
 frame at all: one mark is under 1 KB and a millisecond. The tiles cover the
@@ -62,7 +61,7 @@ When a click draws an edge, the frame leaves that edge out for 480 ms while
 the pen layer unrolls the ring into it, spinning up as it pays out, and winds
 a new ring onto the far end, coasting to rest. Then the next frame includes
 the edge; until it arrives, the pen layer keeps drawing the edge
-(`KittyFrame::hides`). Other protocols show a still ring and no animation.
+(`KittyFrame::hides`).
 
 **Input.** With SGR-Pixels mouse reporting (mode 1016: Ghostty, Kitty,
 WezTerm, Rex; not through tmux), panning and dragging follow the pointer pixel
@@ -83,7 +82,8 @@ the editor runs, so Cmd shortcuts reach it; it's restored on exit.
 | `ui/view.rs` | Toolbar, canvas sizing, image cache |
 | `ui/renderer.rs` | Background render worker and its one-scene mailbox |
 | `ui/canvas.rs`, `ui/theme.rs` | SVG scene and Catppuccin Frappé colours |
-| `ui/graphics.rs` | Kitty RGBA transport and hover placement |
+| `ui/graphics.rs` | Kitty RGBA transport and overlay placements |
+| `ui/mouse.rs` | Startup capability probe and pointer coordinates |
 | `ui/output.rs`, `ui/clipboard.rs` | Copying to the clipboard |
 | `ui/prefs.rs` | Remembered style and label mode for new vertices (`~/.local/state/petersen/defaults`) |
 
