@@ -5,12 +5,21 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, such as v0.1.0
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
 jobs:
   verify:
@@ -33,6 +42,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
 
       - name: Set up Rust
@@ -54,16 +64,16 @@ jobs:
           typst compile typst/example.typ "$RUNNER_TEMP/petersen-example.pdf"
 
       - name: Build and smoke-test the release archive
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         shell: bash
         env:
           PLATFORM: ${{ matrix.target }}
         run: |
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "petersen") | .version')"
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
 
           cargo build --release --locked
-          package="petersen-$GITHUB_REF_NAME-$PLATFORM"
+          package="petersen-$RELEASE_TAG-$PLATFORM"
           mkdir -p "dist/$package"
           cp target/release/petersen LICENSE typst/graph.typ typst/example.typ "dist/$package/"
 
@@ -77,7 +87,7 @@ jobs:
           "$RUNNER_TEMP/$package/petersen" --help
 
       - name: Upload release archive
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: petersen-${{ matrix.target }}
@@ -86,7 +96,7 @@ jobs:
 
   draft-release:
     name: Prepare GitHub release draft
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.tag != ''
     needs: verify
     runs-on: ubuntu-24.04
     permissions:
@@ -96,6 +106,7 @@ jobs:
       - name: Check out tagged helper and example
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
       - name: Download all tested archives
@@ -113,10 +124,10 @@ jobs:
           cp typst/graph.typ typst/example.typ dist/
           cd dist
           sha256sum ./*.tar.gz graph.typ example.typ > SHA256SUMS
-          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"; then
+          if draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"; then
             test "$draft" = "true"
-            gh release upload "$GITHUB_REF_NAME" ./*.tar.gz graph.typ example.typ SHA256SUMS --clobber
+            gh release upload "$RELEASE_TAG" ./*.tar.gz graph.typ example.typ SHA256SUMS --clobber
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes \
               ./*.tar.gz graph.typ example.typ SHA256SUMS
           fi
