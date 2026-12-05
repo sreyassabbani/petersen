@@ -97,8 +97,27 @@ pub(super) fn options() -> &'static usvg::Options<'static> {
 }
 
 fn full_options() -> usvg::Options<'static> {
+    use usvg::fontdb::{Family, Query};
+
     let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
+    let db = options.fontdb_mut();
+    db.load_system_fonts();
+    // A system alias can point to a family that is not installed. Preserve
+    // a working alias, otherwise resolve monospace to a font we loaded.
+    let monospace = Query {
+        families: &[Family::Monospace],
+        ..Query::default()
+    };
+    if db.query(&monospace).is_none() {
+        let family = db
+            .faces()
+            .filter(|face| face.monospaced)
+            .chain(db.faces())
+            .find_map(|face| face.families.first().map(|(name, _)| name.clone()));
+        if let Some(family) = family {
+            db.set_monospace_family(family);
+        }
+    }
     options
 }
 
