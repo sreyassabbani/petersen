@@ -1,0 +1,122 @@
+name: CI and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux-x86_64
+          - runner: ubuntu-22.04-arm
+            target: linux-aarch64
+          - runner: macos-15-intel
+            target: macos-x86_64
+          - runner: macos-15
+            target: macos-aarch64
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup override set stable
+
+      - name: Set up Typst
+        uses: typst-community/setup-typst@fbac17edf51dfb2f55acc53e0519c58fc4c9f597 # v5
+        with:
+          typst-version: "0.15.1"
+
+      - name: Check formatting, lint, and tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          typst --version
+          cargo test --locked
+          typst compile typst/example.typ "$RUNNER_TEMP/petersen-example.pdf"
+
+      - name: Build and smoke-test the release archive
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.target }}
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "petersen") | .version')"
+          test "$GITHUB_REF_NAME" = "v$version"
+
+          cargo build --release --locked
+          package="petersen-$GITHUB_REF_NAME-$PLATFORM"
+          mkdir -p "dist/$package"
+          cp target/release/petersen LICENSE typst/graph.typ typst/example.typ "dist/$package/"
+
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --force --sign - "dist/$package/petersen"
+            codesign --verify --strict "dist/$package/petersen"
+          fi
+
+          tar -czf "dist/$package.tar.gz" -C dist "$package"
+          tar -xzf "dist/$package.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$package/petersen" --help
+
+      - name: Upload release archive
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: petersen-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  draft-release:
+    name: Prepare GitHub release draft
+    if: github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out tagged helper and example
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download all tested archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: petersen-*
+          merge-multiple: true
+          path: dist
+
+      - name: Attach assets and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp typst/graph.typ typst/example.typ dist/
+          cd dist
+          sha256sum ./*.tar.gz graph.typ example.typ > SHA256SUMS
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"; then
+            test "$draft" = "true"
+            gh release upload "$GITHUB_REF_NAME" ./*.tar.gz graph.typ example.typ SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+              ./*.tar.gz graph.typ example.typ SHA256SUMS
+          fi
