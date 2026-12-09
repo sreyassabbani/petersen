@@ -200,12 +200,11 @@ pub(super) struct KittyCanvas {
     /// Canvas size and strip thicknesses of the uploaded marquee sprites.
     marquee_sprites: Option<((u32, u32), (u32, u32))>,
     marquee_placement: Option<(MarqueeRect, Rect, (u16, u16))>,
-    /// Vertices the shown frame leaves out (dragged or relabeled), which the
-    /// moving tiles then draw.
-    frame_omits: Vec<u64>,
-    frame_cuts: Vec<crate::core::Edge>,
+    /// Vertices and edges the shown frame leaves out (dragged or relabeled),
+    /// which the moving tiles then draw.
+    frame_omits: super::Omit,
     /// An edge the shown frame leaves out while it is animated in.
-    frame_hides: Option<crate::core::Edge>,
+    frame_hides: Option<u64>,
     tiles: TileSet,
     decor: TileSet,
     pen: TileSet,
@@ -290,8 +289,7 @@ impl KittyCanvas {
             frame: None,
             view: None,
             frame_fits: None,
-            frame_omits: Vec::new(),
-            frame_cuts: Vec::new(),
+            frame_omits: super::Omit::default(),
             frame_hides: None,
             tiles: TileSet {
                 z: -1,
@@ -309,13 +307,10 @@ impl KittyCanvas {
             },
         }
     }
-    pub(super) fn frame_omits(&self) -> &[u64] {
+    pub(super) fn frame_omits(&self) -> &super::Omit {
         &self.frame_omits
     }
-    pub(super) fn frame_cuts(&self) -> &[crate::core::Edge] {
-        &self.frame_cuts
-    }
-    pub(super) fn frame_hides(&self) -> Option<crate::core::Edge> {
+    pub(super) fn frame_hides(&self) -> Option<u64> {
         self.frame_hides
     }
     /// The camera the canvas on screen shows: the uploaded frame's, shifted
@@ -363,7 +358,6 @@ impl KittyCanvas {
     pub(super) fn stage_frame(&mut self, frame: KittyFrame) {
         self.pending.push_str(&frame.upload);
         self.frame_omits = frame.omits;
-        self.frame_cuts = frame.cuts;
         self.frame_hides = frame.hides;
         self.frame = Some((frame.camera, frame.margin));
         self.view = None;
@@ -532,8 +526,7 @@ impl KittyCanvas {
         self.tiles.forget();
         self.decor.forget();
         self.pen.forget();
-        self.frame_omits.clear();
-        self.frame_cuts.clear();
+        self.frame_omits = super::Omit::default();
         self.frame_hides = None;
         self.hover_size = None;
         self.hover_placement = None;
@@ -620,12 +613,10 @@ pub(super) struct KittyFrame {
     pub upload: String,
     pub camera: crate::core::Camera,
     pub margin: (u32, u32),
-    /// Vertices it leaves out (see `Layer::Still`); empty for a full frame.
-    pub omits: Vec<u64>,
-    /// Other edges it leaves out, which cross a moving mark.
-    pub cuts: Vec<crate::core::Edge>,
+    /// Vertices, edges, and cut edges it leaves out (see `Layer::Still`).
+    pub omits: super::Omit,
     /// An edge it leaves out while the pen animates it in.
-    pub hides: Option<crate::core::Edge>,
+    pub hides: Option<u64>,
 }
 
 pub(super) fn encode_frame(pix: Pixmap, transport: Transport, tmux: bool) -> Result<String> {
@@ -770,8 +761,7 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: crate::ui::Omit::default(),
             hides: None,
         });
         canvas.stage_view(camera, scale, Rect::new(0, 1, 80, 20), cell);
@@ -836,8 +826,7 @@ mod tests {
             upload: "UPLOAD".into(),
             camera,
             margin: (20, 20),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: crate::ui::Omit::default(),
             hides: None,
         });
         canvas.stage_view(camera, scale, area, cell);

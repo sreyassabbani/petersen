@@ -3,8 +3,9 @@ use std::fmt::Write as _;
 use anyhow::Result;
 
 use crate::core::{Graph, VertexStyle};
+use crate::labels::{self, LabelPart};
 
-// Typst strings are literal text; never place user labels in markup or math mode.
+// Quote the literal portions of a label when they need escaping.
 fn typst_string(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
@@ -22,6 +23,10 @@ fn typst_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0 + 0.0
 }
 
 // Pasteable graph IR. The shared `graph` helper owns all Fletcher details.
@@ -63,7 +68,14 @@ pub fn export_typst(graph: &Graph) -> Result<String> {
     if !graph.edges.is_empty() {
         out.push_str("  edges: (\n");
         for edge in &graph.edges {
-            writeln!(out, "    (\"v{}\", \"v{}\"),", edge.a, edge.b).unwrap();
+            let (u, v) = (round4(edge.curve.0), round4(edge.curve.1));
+            if u == 0.0 && v == 0.0 {
+                writeln!(out, "    (\"v{}\", \"v{}\"),", edge.a, edge.b).unwrap();
+            } else if u == 0.0 {
+                writeln!(out, "    (\"v{}\", \"v{}\", {v}),", edge.a, edge.b).unwrap();
+            } else {
+                writeln!(out, "    (\"v{}\", \"v{}\", ({u}, {v})),", edge.a, edge.b).unwrap();
+            }
         }
         out.push_str("  ),\n");
     }
@@ -78,17 +90,32 @@ fn style_name(style: VertexStyle) -> &'static str {
     style.name()
 }
 
-// Keep ordinary labels readable. Complex strings use text() so literal markup,
-// newlines and Unicode retain their exact meaning when pasted into Typst.
 fn content(label: &str) -> String {
-    if label.trim() == label
+    let parts = labels::parts(label);
+    let safe_markup = label.trim() == label
         && !label.contains("  ")
-        && label.chars().all(|c| c.is_alphanumeric() || c == ' ')
-    {
-        format!("[{label}]")
-    } else {
-        format!("text({})", typst_string(label))
+        && parts.iter().all(|part| match part {
+            LabelPart::Text(text) => text.chars().all(|c| c.is_alphanumeric() || c == ' '),
+            LabelPart::Greek { .. } => true,
+        });
+    if let [LabelPart::Greek { source, .. }] = parts.as_slice() {
+        return (*source).to_owned();
     }
+    if safe_markup {
+        return format!("[{label}]");
+    }
+    if let [LabelPart::Text(text)] = parts.as_slice() {
+        return format!("text({})", typst_string(text));
+    }
+    let mut out = String::from("[");
+    for part in parts {
+        match part {
+            LabelPart::Text(text) => write!(out, "#text({})", typst_string(text)).unwrap(),
+            LabelPart::Greek { source, .. } => out.push_str(source),
+        }
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(test)]
@@ -146,5 +173,21 @@ mod tests {
     #[test]
     fn empty_graph_is_empty_content() {
         assert_eq!(export_typst(&Graph::default()).unwrap(), "");
+    }
+    #[test]
+    fn exports_curved_and_parallel_edges() {
+        let mut graph = Graph::default();
+        let a = graph.add_vertex(0., 0.);
+        let b = graph.add_vertex(2., 0.);
+        graph.connect(a, b);
+        graph.connect(a, b);
+        graph.connect_with_curve(a, b, (0.125, -0.35));
+        let output = export_typst(&graph).unwrap();
+        assert!(output.contains("(\"v1\", \"v2\"),"), "{output}");
+        assert!(output.contains("(\"v1\", \"v2\", 0.2),"), "{output}");
+        assert!(
+            output.contains("(\"v1\", \"v2\", (0.125, -0.35)),"),
+            "{output}"
+        );
     }
 }

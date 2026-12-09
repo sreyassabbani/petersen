@@ -1,10 +1,13 @@
 //! Describe the graph as SVG. usvg owns font discovery/shaping/measurement;
 //! resvg owns antialiasing, compositing, masks and rasterization.
 use super::*;
+use crate::core::QuadBezier;
 use resvg::{tiny_skia::Transform, usvg};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::OnceLock};
+
+mod placement;
 
 /// The pen ring's turn is stored in thousandths of a dash.
 pub(super) const SPIN_STEPS: u16 = 1000;
@@ -76,7 +79,7 @@ fn pen_arc(
 static FULL_FONTS: OnceLock<usvg::Options<'static>> = OnceLock::new();
 
 /// Scanning every system font (~900 faces on macOS) takes ~100 ms. The canvas
-/// only names two families, so early frames use just those files while
+/// only needs a few families, so early frames use just those files while
 /// [`preload_fonts`] builds the full database (for Unicode fallback) off-thread.
 pub(super) fn options() -> &'static usvg::Options<'static> {
     if let Some(full) = FULL_FONTS.get() {
@@ -125,12 +128,17 @@ pub(super) fn preload_fonts() {
     std::thread::spawn(|| FULL_FONTS.get_or_init(full_options));
 }
 
-/// Regular GeistMono Nerd Font Mono and Menlo, found by file name: walking
-/// the font directories is cheap, parsing every face is not.
+/// Load the usual macOS fallbacks and look for the preferred faces by filename.
 fn label_font_files() -> Vec<std::path::PathBuf> {
-    // Menlo ships at a fixed path; walking all of /System/Library/Fonts costs ~25 ms.
-    let menlo = std::path::PathBuf::from("/System/Library/Fonts/Menlo.ttc");
-    let mut found: Vec<_> = menlo.exists().then_some(menlo).into_iter().collect();
+    let mut found: Vec<_> = [
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+        "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .filter(|path| path.exists())
+    .collect();
     let mut dirs = vec![std::path::PathBuf::from("/Library/Fonts")];
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(std::path::Path::new(&home).join("Library/Fonts"));
@@ -145,7 +153,13 @@ fn label_font_files() -> Vec<std::path::PathBuf> {
             if entry.file_type().is_ok_and(|t| t.is_dir()) || path.is_dir() {
                 dirs.push(path);
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name == "Menlo.ttc" || name.starts_with("GeistMonoNerdFontMono-Regular.") {
+                if name == "Menlo.ttc"
+                    || name.starts_with("GeistMonoNerdFontMono-Regular.")
+                    || matches!(
+                        name,
+                        "cmunrm.otf" | "cmunti.otf" | "cmunrm.ttf" | "cmunti.ttf"
+                    )
+                {
                     if found.contains(&path) {
                         continue;
                     }
@@ -222,13 +236,28 @@ fn shape_label(text: &str, font: f64, scale: (f64, f64), fonts: &usvg::Options) 
         offset: (0, 0),
         bounds: None,
     };
+    use crate::labels::LabelPart;
+    let mut spans = String::new();
+    for part in crate::labels::parts(text) {
+        match part {
+            LabelPart::Text(text) => spans.push_str(&xml(text)),
+            LabelPart::Greek { glyph, .. } => {
+                let style = if glyph.is_lowercase() {
+                    "italic"
+                } else {
+                    "normal"
+                };
+                write!(spans, r#"<tspan font-family="'CMU Serif', 'Times New Roman', 'Liberation Serif', 'DejaVu Serif', serif, Menlo, monospace" font-style="{style}">{glyph}</tspan>"#).unwrap();
+            }
+        }
+    }
     let svg = document(
         1.,
         1.,
         &format!(
             r#"<text x="0" y="0" text-anchor="middle" dominant-baseline="central" font-family="'GeistMono Nerd Font Mono', Menlo, monospace" font-size="{font}" fill="{}" xml:space="preserve">{}</text>"#,
             theme::color(theme::FOREGROUND),
-            xml(text)
+            spans
         ),
     );
     let Ok(tree) = usvg::Tree::from_str(&svg, fonts) else {
@@ -346,6 +375,13 @@ enum Hole {
 }
 
 impl Hole {
+    fn contains(&self, p: (f64, f64)) -> bool {
+        match *self {
+            Hole::Circle(c, r) => (p.0 - c.0).hypot(p.1 - c.1) < r,
+            Hole::Rect(min, max) => p.0 > min.0 && p.0 < max.0 && p.1 > min.1 && p.1 < max.1,
+        }
+    }
+
     /// Parameter interval of segment p + t(q - p) lying inside this hole.
     fn interval(&self, p: (f64, f64), q: (f64, f64)) -> Option<(f64, f64)> {
         let d = (q.0 - p.0, q.1 - p.1);
@@ -380,6 +416,80 @@ impl Hole {
         let (lo, hi) = (lo.max(0.), hi.min(1.));
         (lo < hi).then_some((lo, hi))
     }
+
+    pub(super) fn intersects_curve(&self, bez: &QuadBezier) -> bool {
+        const STEPS: usize = 32;
+        let mut prev = bez.a;
+        for i in 1..=STEPS {
+            let curr = bez.eval(i as f64 / STEPS as f64);
+            if self.interval(prev, curr).is_some() {
+                return true;
+            }
+            prev = curr;
+        }
+        false
+    }
+
+    /// Parameter intervals of `bez` lying inside this hole.
+    fn curve_intervals(&self, bez: &QuadBezier) -> Vec<(f64, f64)> {
+        const STEPS: usize = 48;
+        let refine = |mut out_t: f64, mut in_t: f64| -> f64 {
+            for _ in 0..8 {
+                let mid = 0.5 * (out_t + in_t);
+                if self.contains(bez.eval(mid)) {
+                    in_t = mid;
+                } else {
+                    out_t = mid;
+                }
+            }
+            0.5 * (out_t + in_t)
+        };
+        let mut raw = Vec::new();
+        let mut prev = bez.a;
+        for i in 1..=STEPS {
+            let t0 = (i - 1) as f64 / STEPS as f64;
+            let t1 = i as f64 / STEPS as f64;
+            let curr = bez.eval(t1);
+            if let Some((l0, l1)) = self.interval(prev, curr) {
+                let dt = t1 - t0;
+                let a = if l0 > 0. && !self.contains(prev) {
+                    let mid = t0 + 0.5 * (l0 + l1) * dt;
+                    if self.contains(bez.eval(mid)) {
+                        refine(t0, mid)
+                    } else {
+                        t0 + l0 * dt
+                    }
+                } else {
+                    t0 + l0 * dt
+                };
+                let b = if l1 < 1. && !self.contains(curr) {
+                    let mid = t0 + 0.5 * (l0 + l1) * dt;
+                    if self.contains(bez.eval(mid)) {
+                        refine(t1, mid)
+                    } else {
+                        t0 + l1 * dt
+                    }
+                } else {
+                    t0 + l1 * dt
+                };
+                if a < b {
+                    raw.push((a, b));
+                }
+            }
+            prev = curr;
+        }
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in raw {
+            if let Some(last) = merged.last_mut() {
+                if a <= last.1 + 1e-6 {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        merged
+    }
 }
 
 /// Edges, other than those of `ids`, that cross the circle or plain label of
@@ -392,7 +502,7 @@ pub(super) fn cut_edges(
     camera: Camera,
     (w, h): (f64, f64),
     scale: (f64, f64),
-) -> Vec<Edge> {
+) -> Vec<u64> {
     let Sizes { font, ring, .. } = sizes(camera.zoom);
     let mut holes = Vec::new();
     for v in graph.vertices.iter().filter(|v| ids.contains(&v.id)) {
@@ -424,16 +534,22 @@ pub(super) fn cut_edges(
         .iter()
         .filter(|e| !ids.contains(&e.a) && !ids.contains(&e.b))
         .filter(|e| match (at.get(&e.a), at.get(&e.b)) {
-            (Some(p), Some(q)) => holes.iter().any(|hole| hole.interval(*p, *q).is_some()),
+            (Some(p), Some(q)) => {
+                if e.is_curved() {
+                    let bez = QuadBezier::from_screen(*p, *q, e.curve);
+                    holes.iter().any(|hole| hole.intersects_curve(&bez))
+                } else {
+                    holes.iter().any(|hole| hole.interval(*p, *q).is_some())
+                }
+            }
             _ => false,
         })
-        .copied()
+        .map(|e| e.id)
         .collect()
 }
 
-/// Visible parameter ranges of a segment after removing every hole.
-fn visible_pieces(p: (f64, f64), q: (f64, f64), holes: &[Hole]) -> Vec<(f64, f64)> {
-    let mut cuts: Vec<_> = holes.iter().filter_map(|h| h.interval(p, q)).collect();
+/// Complement of sorted/overlapping `cuts` inside `[0, 1]`.
+fn subtract_cuts(mut cuts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut pieces = Vec::new();
     let mut start = 0.;
@@ -449,9 +565,55 @@ fn visible_pieces(p: (f64, f64), q: (f64, f64), holes: &[Hole]) -> Vec<(f64, f64
     pieces
 }
 
+/// Visible parameter ranges of a segment after removing every hole.
+fn visible_pieces(p: (f64, f64), q: (f64, f64), holes: &[Hole]) -> Vec<(f64, f64)> {
+    subtract_cuts(holes.iter().filter_map(|h| h.interval(p, q)).collect())
+}
+
+/// Visible parameter ranges of a quadratic Bezier after removing every hole.
+fn visible_curve_pieces(bez: &QuadBezier, holes: &[Hole]) -> Vec<(f64, f64)> {
+    subtract_cuts(holes.iter().flat_map(|h| h.curve_intervals(bez)).collect())
+}
+
+fn write_bezier_svg(scene: &mut String, bez: &QuadBezier, holes: &[Hole], attrs: &str) {
+    for (t0, t1) in visible_curve_pieces(bez, holes) {
+        let sub = bez.sub(t0, t1);
+        write!(
+            scene,
+            r#"<path d="M{} {} Q{} {} {} {}" fill="none"{attrs}/>"#,
+            sub.a.0, sub.a.1, sub.c.0, sub.c.1, sub.b.0, sub.b.1
+        )
+        .unwrap();
+    }
+}
+
+fn write_edge_svg(
+    scene: &mut String,
+    p: (f64, f64),
+    q: (f64, f64),
+    curve: (f64, f64),
+    holes: &[Hole],
+    attrs: &str,
+) {
+    if curve == (0., 0.) {
+        let at = |t: f64| (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
+        for (t0, t1) in visible_pieces(p, q, holes) {
+            let (a, b) = (at(t0), at(t1));
+            write!(
+                scene,
+                r#"<line x1="{}" y1="{}" x2="{}" y2="{}"{attrs}/>"#,
+                a.0, a.1, b.0, b.1
+            )
+            .unwrap();
+        }
+    } else {
+        let bez = QuadBezier::from_screen(p, q, curve);
+        write_bezier_svg(scene, &bez, holes, attrs);
+    }
+}
+
 /// Mark sizes in logical pixels at `zoom`. They follow `typst/graph.typ`
-/// (12pt text, 1.8pt dots, 10pt circles, 0.7pt strokes, labels centered 8.8pt
-/// out) scaled by zoom, so the preview matches the PDF. Floors keep a
+/// (12pt text, 1.8pt dots, 10pt circles, 0.7pt strokes) scaled by zoom, so the preview matches the PDF. Floors keep a
 /// zoomed-out view legible.
 pub(super) fn sizes(zoom: f64) -> Sizes {
     let pt = zoom / crate::core::UNIT_PT;
@@ -463,43 +625,7 @@ pub(super) fn sizes(zoom: f64) -> Sizes {
         dot,
         ring: (10. * pt).max(5.),
         stroke: (0.7 * pt).max(1.),
-        reach: (crate::core::LABEL_REACH * zoom).max(dot + font * 0.6),
     }
-}
-
-/// Label direction (an index into `COMPASS`) per vertex id.
-type Directions = Rc<HashMap<u64, usize>>;
-
-thread_local! {
-    /// The last graph's directions, keyed by a hash of positions and edges.
-    static DIRECTIONS: RefCell<Option<(u64, Directions)>> = const { RefCell::new(None) };
-}
-
-/// Each vertex's label direction. They depend only on positions and edges,
-/// and choosing them is quadratic in the vertex count, so the last answer is
-/// kept: selection, hover, labels and styles never change it.
-pub(super) fn label_directions(graph: &Graph) -> Directions {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for v in &graph.vertices {
-        (v.id, v.x.to_bits(), v.y.to_bits()).hash(&mut hasher);
-    }
-    for e in &graph.edges {
-        (e.a, e.b).hash(&mut hasher);
-    }
-    let key = hasher.finish();
-    DIRECTIONS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((k, directions)) = cache.as_ref() {
-            if *k == key {
-                return directions.clone();
-            }
-        }
-        let directions =
-            Rc::new(graph.label_directions(crate::core::LABEL_REACH, crate::core::LABEL_CAP));
-        *cache = Some((key, directions.clone()));
-        directions
-    })
 }
 
 /// The screen box around a selection of two or more vertices, padded so
@@ -532,7 +658,6 @@ pub(super) struct Sizes {
     pub dot: f64,
     pub ring: f64,
     pub stroke: f64,
-    pub reach: f64,
 }
 
 pub(super) struct Scene {
@@ -574,36 +699,34 @@ impl App {
     /// its vertex instead of placing a new one under it.
     pub(super) fn hit_label(&self, p: (f64, f64)) -> Option<u64> {
         let (w, h) = self.size();
-        let s = sizes(self.camera.zoom);
+        let camera = self.displayed_camera();
+        let s = sizes(camera.zoom);
         let scale = self.device_scale();
-        let directions = label_directions(&self.graph);
+        let fonts = options();
+        let layout = placement::layout(&self.graph, camera.zoom, scale, fonts, &Layer::All);
+        let (ox, oy) = camera.world_to_screen(0., 0., w, h);
+        let contains = |((l, t), (r, b))| {
+            ((l - 2.)..=(r + 2.)).contains(&p.0) && ((t - 2.)..=(b + 2.)).contains(&p.1)
+        };
         self.graph
             .vertices
             .iter()
             .rev()
             .filter(|v| !v.label.is_empty())
             .find(|v| {
-                let (x, y) = self.camera.world_to_screen(v.x, v.y, w, h);
-                // Shape only labels that could reach `p` (a generous bound),
-                // so hovering after a zoom does not lay out every label.
-                let bound = s.reach + s.font * (v.label.chars().count() as f64 + 2.);
-                if (p.0 - x).abs() > bound || (p.1 - y).abs() > bound {
-                    return false;
+                if v.style == VertexStyle::Dots {
+                    return layout.get(&v.id).is_some_and(|label| {
+                        let ((l, t), (r, b)) = label.bounds;
+                        contains(((l + ox, t + oy), (r + ox, b + oy)))
+                    });
                 }
-                let (lx, ly) = match (v.style, directions.get(&v.id)) {
-                    (VertexStyle::Dots, Some(&d)) => {
-                        let (dx, dy) = crate::core::COMPASS[d].1;
-                        let len = dx.hypot(dy);
-                        (x + dx / len * s.reach, y - dy / len * s.reach)
-                    }
-                    _ => (x, y),
-                };
-                label_sprite(&v.label, s.font, scale, options())
-                    .bounds
-                    .is_some_and(|b| {
-                        (lx + b.0 - 2.0..=lx + b.2 + 2.).contains(&p.0)
-                            && (ly + b.1 - 2.0..=ly + b.3 + 2.).contains(&p.1)
-                    })
+                let (x, y) = camera.world_to_screen(v.x, v.y, w, h);
+                let bound = s.font * (v.label.chars().count() as f64 + 2.);
+                (p.0 - x).abs() <= bound
+                    && (p.1 - y).abs() <= bound
+                    && label_sprite(&v.label, s.font, scale, fonts)
+                        .bounds
+                        .is_some_and(|b| contains(((x + b.0, y + b.1), (x + b.2, y + b.3))))
             })
             .map(|v| v.id)
     }
@@ -670,12 +793,18 @@ impl Scene {
     /// `None` when nothing of it is on screen.
     pub(super) fn render_tiles(&self, tile: u32) -> Result<Option<(Pixmap, (u32, u32))>> {
         let ids: Vec<u64> = match &self.state.layer {
-            Layer::Moving(ids, _) => ids.clone(),
+            Layer::Moving(omit) => omit.vertices.clone(),
             Layer::Decor => self.state.selection.vertices.clone(),
             Layer::Pen => {
                 let mut ids: Vec<u64> = self.state.edge_start.into_iter().collect();
-                ids.extend(self.state.unroll.iter().flat_map(|u| [u.0, u.1]));
-                ids.extend(self.state.hide_edge.iter().flat_map(|e| [e.a, e.b]));
+                ids.extend(self.state.unroll.iter().flat_map(|u| [u.1, u.2]));
+                ids.extend(
+                    self.state
+                        .hide_edge
+                        .and_then(|id| self.state.graph.edge(id))
+                        .into_iter()
+                        .flat_map(|e| [e.a, e.b]),
+                );
                 ids
             }
             _ => anyhow::bail!("tiles draw only the dragged layer, decorations or the pen"),
@@ -685,6 +814,14 @@ impl Scene {
         let scale = (f64::from(width) / w, f64::from(height) / h);
         let sizes = sizes(self.state.camera.zoom);
         let fonts = options();
+        let layout = placement::layout(
+            &self.state.graph,
+            self.state.camera.zoom,
+            scale,
+            fonts,
+            &self.state.layer,
+        );
+        let (ox, oy) = self.state.camera.world_to_screen(0., 0., w, h);
         let (mut lo, mut hi) = (
             (f64::INFINITY, f64::INFINITY),
             (f64::NEG_INFINITY, f64::NEG_INFINITY),
@@ -707,34 +844,38 @@ impl Scene {
         let screen = |v: &crate::core::Vertex| self.state.camera.world_to_screen(v.x, v.y, w, h);
         for v in &self.state.graph.vertices {
             if ids.contains(&v.id) {
-                // The label sits up to `reach` away and spans its own bounds.
-                // Decor draws no labels, only a plain vertex's box: shaping
-                // every selected label here put text layout on the input
-                // thread for a select-all.
-                let label = if decor && v.style != VertexStyle::Plain {
-                    0.
-                } else {
-                    label_sprite(&v.label, sizes.font, scale, fonts)
-                        .bounds
-                        .map_or(0., |b| {
-                            b.0.abs().max(b.1.abs()).max(b.2.abs()).max(b.3.abs())
-                        })
-                };
-                let reach = if decor { 0. } else { sizes.reach };
-                include(screen(v), node + reach + label + 4.);
+                include(screen(v), node);
+                if v.style == VertexStyle::Dots {
+                    if let Some(label) = layout.get(&v.id) {
+                        let ((l, t), (r, b)) = label.bounds;
+                        include((l + ox, t + oy), 4.);
+                        include((r + ox, b + oy), 4.);
+                    }
+                } else if !decor || v.style == VertexStyle::Plain {
+                    if let Some((l, t, r, b)) =
+                        label_sprite(&v.label, sizes.font, scale, fonts).bounds
+                    {
+                        let (x, y) = screen(v);
+                        include((x + l, y + t), 4.);
+                        include((x + r, y + b), 4.);
+                    }
+                }
             }
         }
         for edge in &self.state.graph.edges {
             let shown = if decor {
-                self.state.selection.has_edge(edge)
-                    || self.state.hover_edge.is_some_and(|e| same_edge(&e, edge))
+                self.state.selection.has_edge(edge.id) || self.state.hover_edge == Some(edge.id)
             } else {
-                self.state.layer.shows_edge(edge.a, edge.b)
+                self.state.layer.shows_edge(edge)
             };
             if shown {
-                for id in [edge.a, edge.b] {
-                    if let Some(v) = vertices.get(&id) {
-                        include(screen(v), sizes.stroke + 4.);
+                if let (Some(va), Some(vb)) = (vertices.get(&edge.a), vertices.get(&edge.b)) {
+                    let (pa, pb) = (screen(va), screen(vb));
+                    let pad = sizes.stroke + 6.;
+                    include(pa, pad);
+                    include(pb, pad);
+                    if edge.is_curved() {
+                        include(QuadBezier::from_screen(pa, pb, edge.curve).c, pad);
                     }
                 }
             }
@@ -868,29 +1009,34 @@ impl Scene {
         let state = &self.state;
         let foreground = theme::color(theme::FOREGROUND);
         let accent = theme::color(theme::ACCENT);
-        let line = |scene: &mut String, p: (f64, f64), q: (f64, f64), color: &str, opacity: f64| {
+        let draw_sub = |scene: &mut String, bez: &QuadBezier, color: &str, opacity: f64| {
             if opacity <= 0.01 {
                 return;
             }
-            let at = |t: f64| (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
-            for (t0, t1) in visible_pieces(p, q, holes) {
-                let (a, b) = (at(t0), at(t1));
-                write!(scene, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-opacity="{opacity}" stroke-width="{stroke}" stroke-linecap="round"/>"#, a.0, a.1, b.0, b.1).unwrap();
-            }
+            let attrs = format!(
+                r#" stroke="{color}" stroke-opacity="{opacity}" stroke-width="{stroke}" stroke-linecap="round""#
+            );
+            write_bezier_svg(scene, bez, holes, &attrs);
         };
         // An edge the frame on screen lacks, drawn exactly as the next frame will.
-        let unrolling = state.unroll.map(|(a, b, _)| (a.min(b), a.max(b)));
+        let unrolling = state.unroll.map(|(edge_id, ..)| edge_id);
         if let Some(e) = state
             .hide_edge
-            .filter(|e| unrolling != Some((e.a.min(e.b), e.a.max(e.b))))
+            .filter(|&id| unrolling != Some(id))
+            .and_then(|id| state.graph.edge(id))
         {
             if let (Some((p, _)), Some((q, _))) = (rings.get(&e.a), rings.get(&e.b)) {
-                line(scene, *p, *q, &foreground, 1.);
+                let attrs = format!(
+                    r#" stroke="{foreground}" stroke-width="{stroke}" stroke-linecap="round""#
+                );
+                write_edge_svg(scene, *p, *q, e.curve, holes, &attrs);
             }
         }
         let mut busy = Vec::new();
-        if let Some((from, to, k)) = state.unroll {
-            if let (Some(&(pa, ra)), Some(&(pb, rb))) = (rings.get(&from), rings.get(&to)) {
+        if let Some((edge_id, from, to, k)) = state.unroll {
+            if let (Some(edge), Some(&(pa, ra)), Some(&(pb, rb))) =
+                (state.graph.edge(edge_id), rings.get(&from), rings.get(&to))
+            {
                 busy = vec![from, to];
                 let t = f64::from(k) / 1000.;
                 // The ring spins up as it pays out, accelerating; the thread
@@ -899,9 +1045,30 @@ impl Scene {
                 let out = ease_in_quart(t / 0.62);
                 let up = ease_out_cubic((t - 0.58) / 0.42);
                 let tint = ease_in_out_sine((t - 0.5) / 0.5);
-                let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
-                let len = dx.hypot(dy).max(1e-6);
-                let toward = dy.atan2(dx);
+                let curve = edge.curve_from(from);
+                let (toward, arrive, sub) = if curve == (0., 0.) {
+                    let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
+                    let len = dx.hypot(dy).max(1e-6);
+                    let toward = dy.atan2(dx);
+                    let reach = ra + out * (len - ra);
+                    let head = (pa.0 + dx / len * reach, pa.1 + dy / len * reach);
+                    let mid = ((pa.0 + head.0) * 0.5, (pa.1 + head.1) * 0.5);
+                    (
+                        toward,
+                        toward,
+                        QuadBezier {
+                            a: pa,
+                            c: mid,
+                            b: head,
+                        },
+                    )
+                } else {
+                    let bez = QuadBezier::from_screen(pa, pb, curve);
+                    let t0 = bez.tangent(0.0);
+                    let t1 = bez.tangent(1.0);
+                    let sub = bez.sub(0.0, out.clamp(0., 1.));
+                    (t0.1.atan2(t0.0), t1.1.atan2(t1.0), sub)
+                };
                 // Its tail runs clockwise into the point facing the new
                 // neighbor, as if the dashes were thread leaving the spool.
                 let left = (1. - out) * TAU;
@@ -916,11 +1083,9 @@ impl Scene {
                     out * TAU,
                     &accent,
                 );
-                let reach = ra + out * (len - ra);
-                let head = (pa.0 + dx / len * reach, pa.1 + dy / len * reach);
                 // The thread settles into the edge's own color as it lands.
-                line(scene, pa, head, &foreground, tint);
-                line(scene, pa, head, &accent, 1. - tint);
+                draw_sub(scene, &sub, &foreground, tint);
+                draw_sub(scene, &sub, &accent, 1. - tint);
                 if state.edge_start == Some(to) {
                     // Its dashes ride the winding end in and coast to rest (a
                     // whole turn later they match the still ring exactly).
@@ -928,7 +1093,7 @@ impl Scene {
                         scene,
                         pb,
                         rb,
-                        toward + PI,
+                        arrive + PI,
                         up * TAU,
                         state.spin,
                         (up - 1.) * TAU,
@@ -957,13 +1122,13 @@ impl Scene {
         let mut labels = Vec::new();
         let mut nodes = String::new();
         let mut holes = Vec::new();
-        let directions = label_directions(&state.graph);
+        let layout = placement::layout(&state.graph, state.camera.zoom, scale, fonts, &state.layer);
+        let (ox, oy) = state.camera.world_to_screen(0., 0., w, h);
         let Sizes {
             font,
             dot,
             ring,
             stroke,
-            reach,
         } = sizes(state.camera.zoom);
         let layer = &state.layer;
         let decor = *layer == Layer::Decor;
@@ -976,15 +1141,19 @@ impl Scene {
         for v in &state.graph.vertices {
             let (x, y) = state.camera.world_to_screen(v.x, v.y, w, h);
             let selected = state.selection.has_vertex(v.id);
-            // Fletcher centers the label node on the offset point.
-            let (lx, ly) = if v.style == VertexStyle::Dots {
-                // World y points up; screen y points down.
-                let (dx, dy) = crate::core::COMPASS[directions[&v.id]].1;
-                let len = dx.hypot(dy);
-                (x + dx / len * reach, y - dy / len * reach)
-            } else {
-                (x, y)
-            };
+            let placement = layout.get(&v.id);
+            let (lx, ly) =
+                placement.map_or((x, y), |label| (x + label.offset.0, y + label.offset.1));
+            if let (Layer::Moving(omit), Some(label)) = (layer, placement) {
+                // A dragged edge can cross a label already in the frame.
+                if !omit.vertices.contains(&v.id) {
+                    let ((l, t), (r, b)) = label.bounds;
+                    holes.push(Hole::Rect(
+                        (l + ox - 1., t + oy - 1.),
+                        (r + ox + 1., b + oy + 1.),
+                    ));
+                }
+            }
             // Decorations draw no labels; only plain ones matter there (their
             // box clips edges and marks the selection). Shaping every label
             // would put text layout on the input thread.
@@ -1068,15 +1237,17 @@ impl Scene {
         .unwrap();
         // Resolve endpoints once instead of scanning all vertices per edge.
         let vertices: HashMap<_, _> = state.graph.vertices.iter().map(|v| (v.id, v)).collect();
+        let show_handle =
+            !pen && state.selection.vertices.is_empty() && state.selection.edges.len() == 1;
         for edge in &state.graph.edges {
-            let selected = state.selection.has_edge(edge);
-            let hovered = state.hover_edge.is_some_and(|e| same_edge(&e, edge));
+            let selected = state.selection.has_edge(edge.id);
+            let hovered = state.hover_edge == Some(edge.id);
             let shown = if decor {
                 selected || hovered
             } else {
-                layer.shows_edge(edge.a, edge.b)
+                layer.shows_edge(edge)
             };
-            if !shown {
+            if !shown || (*layer == Layer::All && state.hide_edge == Some(edge.id)) {
                 continue;
             }
             if let (Some(a), Some(b)) = (vertices.get(&edge.a), vertices.get(&edge.b)) {
@@ -1093,13 +1264,28 @@ impl Scene {
                 } else {
                     String::new()
                 };
-                let at = |t: f64| (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
-                for (t0, t1) in visible_pieces(p, q, &holes) {
-                    let (a, b) = (at(t0), at(t1));
+                write_edge_svg(&mut scene, p, q, edge.curve, &holes, &highlight);
+                if selected
+                    && show_handle
+                    && (edge.is_curved() || state.edge_handle == Some(edge.id))
+                {
+                    let mid = if edge.is_curved() {
+                        QuadBezier::from_screen(p, q, edge.curve).eval(0.5)
+                    } else {
+                        ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5)
+                    };
+                    let ring_r = (dot * 1.5).max(3.4) + cover;
+                    let core_r = (dot * 0.7).max(1.6) + cover;
                     write!(
-                        scene,
-                        r#"<line x1="{}" y1="{}" x2="{}" y2="{}"{highlight}/>"#,
-                        a.0, a.1, b.0, b.1
+                        nodes,
+                        r#"<circle cx="{}" cy="{}" r="{ring_r}" fill="none" stroke="{accent}" stroke-width="1.3"/>"#,
+                        mid.0, mid.1
+                    )
+                    .unwrap();
+                    write!(
+                        nodes,
+                        r#"<circle cx="{}" cy="{}" r="{core_r}" fill="{accent}"/>"#,
+                        mid.0, mid.1
                     )
                     .unwrap();
                 }
@@ -1124,6 +1310,7 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::QuadBezier;
     #[test]
     fn native_pixels_and_transparent_background_survive_png_encoding() {
         let mut app = super::super::test_support::app();
@@ -1159,6 +1346,17 @@ mod tests {
         ));
         assert!(label_sprite("", 12., (2., 2.), fonts).pix.is_none());
     }
+
+    #[test]
+    fn greek_math_insert_shapes_as_one_glyph() {
+        let fonts = options();
+        let width = |text| {
+            let (left, _, right, _) = label_sprite(text, 20., (1., 1.), fonts).bounds.unwrap();
+            right - left
+        };
+        assert!(width("$lambda$") < width("lambda") / 2.);
+        assert!(width("Set $lambda$") > width("Set"));
+    }
     #[test]
     fn edges_are_clipped_out_of_circle_and_label_holes() {
         let holes = [
@@ -1177,6 +1375,19 @@ mod tests {
         assert!(visible_pieces((-1., 0.), (1., 0.), &holes).is_empty());
     }
     #[test]
+    fn curved_edges_clip_out_of_circle_and_label_holes() {
+        let bez = QuadBezier::from_screen((0., 0.), (100., 0.), (0., 0.25));
+        let apex = bez.eval(0.5);
+        let holes = [
+            Hole::Circle((0., 0.), 9.),
+            Hole::Rect((apex.0 - 8., apex.1 - 8.), (apex.0 + 8., apex.1 + 8.)),
+        ];
+        let pieces = visible_curve_pieces(&bez, &holes);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].0 > 0.05 && pieces[0].1 < 0.5);
+        assert!(pieces[1].0 > 0.5 && (pieces[1].1 - 1.).abs() < 1e-9);
+    }
+    #[test]
     fn dragged_layer_tiles_hold_every_pixel_it_draws_and_nothing_else() {
         let mut app = super::super::test_support::app();
         app.graph.vertices[0].style = VertexStyle::Circles;
@@ -1187,7 +1398,11 @@ mod tests {
         app.graph.connect(near, far);
         let mut scene = app.scene();
         let (width, height) = scene.state.size;
-        scene.state.layer = Layer::Moving(vec![near], Vec::new());
+        scene.state.layer = Layer::Moving(Omit {
+            vertices: vec![near],
+            edges: Vec::new(),
+            cuts: Vec::new(),
+        });
         let full = scene.render().unwrap();
         let (tiles, (x0, y0)) = scene.render_tiles(16).unwrap().unwrap();
         assert!(tiles.width() < width, "tiles cover only the dragged part");
@@ -1213,7 +1428,11 @@ mod tests {
         assert!(drawn > 0);
         // The still layer leaves out the dragged vertex and both its edges,
         // keeping only the far vertex (and the grid).
-        scene.state.layer = Layer::Still(vec![near], Vec::new());
+        scene.state.layer = Layer::Still(Omit {
+            vertices: vec![near],
+            edges: Vec::new(),
+            cuts: Vec::new(),
+        });
         let still = scene
             .svg_scene(
                 scene.logical_size.0,

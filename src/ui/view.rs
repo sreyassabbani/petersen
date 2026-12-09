@@ -157,30 +157,35 @@ impl App {
         let scale = self.device_scale();
         let (pw, ph) = self.pixel_size();
         let (w, h) = self.size();
-        // While vertices are dragged or relabeled, the frame holds
-        // the still part and stays the same while the pointer moves or keys
-        // are typed; `moving_scene` draws the rest as tiles.
-        let (mut graph, layer) = match self.moving() {
-            Some((ids, still)) => {
-                let cuts =
-                    canvas::cut_edges(&self.preview_graph(), &ids, self.camera, self.size(), scale);
-                (still, Layer::Still(ids, cuts))
+        // While vertices or edges are dragged (or vertices relabeled while typing),
+        // the frame holds the still part and stays the same while the pointer
+        // moves or keys are typed; `moving_scene` draws the rest as tiles.
+        let (graph, layer) = match self.moving() {
+            Some((vertices, edges, still)) => {
+                let cuts = canvas::cut_edges(
+                    &self.preview_graph(),
+                    &vertices,
+                    self.camera,
+                    self.size(),
+                    scale,
+                );
+                (
+                    still,
+                    Layer::Still(Omit {
+                        vertices,
+                        edges,
+                        cuts,
+                    }),
+                )
             }
             _ => (self.preview_graph(), Layer::All),
         };
         // An edge the pen is unrolling into is drawn by the pen layer until
         // the animation ends; then this frame gets it.
         let hide_edge = match (&layer, self.unroll) {
-            (Layer::All, Some((a, b, _))) => graph
-                .edges
-                .iter()
-                .find(|e| (e.a, e.b) == (a, b) || (e.a, e.b) == (b, a))
-                .copied(),
+            (Layer::All, Some((edge_id, ..))) => graph.edge(edge_id).map(|e| e.id),
             _ => None,
         };
-        if let Some(edge) = hide_edge {
-            graph.edges.retain(|e| *e != edge);
-        }
         canvas::Scene {
             margin,
             state: CanvasState {
@@ -188,6 +193,7 @@ impl App {
                 camera: self.camera,
                 selection: Selection::default(),
                 edge_start: None,
+                edge_handle: None,
                 hover_edge: None,
                 size: (pw + 2 * margin.0, ph + 2 * margin.1),
                 layer,
@@ -202,25 +208,41 @@ impl App {
         }
     }
 
-    /// The vertices being changed continuously (dragged, or relabeled while
-    /// typing) and the graph the still frame is drawn from.
-    fn moving(&self) -> Option<(Vec<u64>, Graph)> {
+    /// The vertices or edges being changed continuously (dragged, or relabeled
+    /// while typing) and the graph the still frame is drawn from.
+    fn moving(&self) -> Option<(Vec<u64>, Vec<u64>, Graph)> {
         match &self.drag {
             Some(Drag::Vertices {
                 ids,
                 original,
                 moved: true,
                 ..
-            }) => Some((ids.clone(), original.clone())),
-            _ if self.editing.is_some() && !self.selection.vertices.is_empty() => {
-                Some((self.selection.vertices.clone(), self.graph.clone()))
+            }) => Some((ids.clone(), Vec::new(), original.clone())),
+            Some(Drag::EdgeCurve {
+                edge_id,
+                original,
+                moved: true,
+                ..
+            }) => Some((Vec::new(), vec![*edge_id], original.clone())),
+            _ if self.edge_bend.as_ref().is_some_and(|b| b.moved) => {
+                let bend = self.edge_bend.as_ref().unwrap();
+                Some((Vec::new(), vec![bend.edge_id], bend.original.clone()))
             }
+            _ if self.editing.is_some() && !self.selection.vertices.is_empty() => Some((
+                self.selection.vertices.clone(),
+                Vec::new(),
+                self.graph.clone(),
+            )),
             _ => None,
         }
     }
 
     /// A tile layer over the visible canvas (no pan margin).
-    fn overlay_scene(&self, graph: Graph, layer: Layer) -> canvas::Scene {
+    pub(super) fn overlay_scene(&self, graph: Graph, layer: Layer) -> canvas::Scene {
+        let edge_handle = match &self.drag {
+            Some(Drag::EdgeCurve { edge_id, .. }) => Some(*edge_id),
+            _ => self.edge_bend.as_ref().map(|b| b.edge_id),
+        };
         canvas::Scene {
             margin: (0, 0),
             state: CanvasState {
@@ -228,6 +250,7 @@ impl App {
                 camera: self.camera,
                 selection: self.selection.clone(),
                 edge_start: None,
+                edge_handle,
                 hover_edge: None,
                 size: self.pixel_size(),
                 layer,
@@ -240,17 +263,18 @@ impl App {
     }
 
     /// Everything the shown Kitty frame leaves out, drawn where it is now:
-    /// the vertices being dragged or relabeled with their edges, and other
+    /// the vertices/edges being dragged or relabeled with their edges, and other
     /// edges crossing their marks. Tiles stay until a full frame arrives.
     fn moving_scene(&self) -> Option<canvas::Scene> {
         let canvas = &self.kitty;
-        if canvas.frame_omits().is_empty() {
+        let omits = canvas.frame_omits();
+        if omits.is_empty() {
             return None;
         }
         // Only what the shown frame leaves out: a group that starts moving
         // while an older partial frame is up waits for its own, as the first
         // drag does, instead of showing twice.
-        let layer = Layer::Moving(canvas.frame_omits().to_vec(), canvas.frame_cuts().to_vec());
+        let layer = Layer::Moving(omits.clone());
         let mut scene = self.overlay_scene(self.preview_graph(), layer);
         scene.state.camera = self.displayed_camera();
         Some(scene)
@@ -282,19 +306,18 @@ impl App {
         if !canvas.frame_omits().is_empty() || canvas.shown_camera(self.device_scale()).is_none() {
             return None;
         }
-        let has = |a: u64, b: u64| {
-            self.graph
-                .edges
-                .iter()
-                .any(|e| (e.a, e.b) == (a, b) || (e.a, e.b) == (b, a))
-        };
-        let unroll = self.unroll.and_then(|(a, b, at)| {
+        let unroll = self.unroll.and_then(|(edge_id, a, b, at)| {
             let t = at.elapsed().as_secs_f64() / UNROLL.as_secs_f64();
-            (t < 1. && has(a, b)).then_some((a, b, (t * 1000.) as u16))
+            (t < 1. && self.graph.edge(edge_id).is_some()).then_some((
+                edge_id,
+                a,
+                b,
+                (t * 1000.) as u16,
+            ))
         });
         let hide_edge = canvas
             .frame_hides()
-            .filter(|e| self.graph.edges.contains(e));
+            .filter(|&id| self.graph.edge(id).is_some());
         if self.edge_start.is_none() && unroll.is_none() && hide_edge.is_none() {
             return None;
         }
@@ -460,9 +483,16 @@ impl App {
             return Some((self.status.clone(), Style::default()));
         }
         let hint = if self.editing.is_some() {
-            "Enter saves · Esc cancels · an empty label unlabels"
+            "Enter saves · Esc cancels · $lambda$ inserts λ"
+        } else if self.edge_bend.is_some() {
+            "Move pointer to curve edge · Click or Enter confirms · Esc cancels"
         } else if self.edge_start.is_some() && self.drag.is_none() {
             "Click a vertex or empty canvas to draw an edge · Esc or right-click stops"
+        } else if self.selection.vertices.is_empty()
+            && self.selection.edges.len() == 1
+            && self.drag.is_none()
+        {
+            "Drag or double-click edge to curve · Backspace deletes · Esc deselects"
         } else {
             return None;
         };
@@ -742,7 +772,14 @@ mod tests {
         app.selection = Selection::vertex(1);
         app.edit_label();
         let frame = app.scene().state;
-        assert_eq!(frame.layer, Layer::Still(vec![1], Vec::new()));
+        assert_eq!(
+            frame.layer,
+            Layer::Still(Omit {
+                vertices: vec![1],
+                edges: Vec::new(),
+                cuts: Vec::new(),
+            })
+        );
         app.key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.scene().state == frame, "keystrokes keep the frame");
         // Once that frame is up, tiles draw the typed label.
@@ -752,8 +789,11 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: vec![1],
-            cuts: Vec::new(),
+            omits: Omit {
+                vertices: vec![1],
+                edges: Vec::new(),
+                cuts: Vec::new(),
+            },
             hides: None,
         });
         app.kitty.stage_view(camera, scale, area, cell);
@@ -777,8 +817,7 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: Omit::default(),
             hides: None,
         });
         app.kitty.stage_view(camera, scale, area, cell);
@@ -819,8 +858,7 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: Omit::default(),
             hides: None,
         });
         app.kitty.stage_view(camera, scale, area, cell);
@@ -837,13 +875,17 @@ mod tests {
         let v = app.graph.vertex_mut(label).unwrap();
         v.style = VertexStyle::Plain;
         v.label = "long label".into();
-        let edge = app.graph.edges[0];
+        let edge_id = app.graph.edges[0].id;
         // Typing in place, away from the edge: nothing to cut.
         app.selection = Selection::vertex(label);
         app.edit_label();
         assert_eq!(
             app.scene().state.layer,
-            Layer::Still(vec![label], Vec::new())
+            Layer::Still(Omit {
+                vertices: vec![label],
+                edges: Vec::new(),
+                cuts: Vec::new(),
+            })
         );
         app.key(KeyCode::Esc, KeyModifiers::NONE);
         // Dragged onto the edge, the frame leaves the edge to the tiles.
@@ -859,7 +901,14 @@ mod tests {
             grab: Grab::Vertex,
         });
         let still = app.scene().state;
-        assert_eq!(still.layer, Layer::Still(vec![label], vec![edge]));
+        assert_eq!(
+            still.layer,
+            Layer::Still(Omit {
+                vertices: vec![label],
+                edges: Vec::new(),
+                cuts: vec![edge_id],
+            })
+        );
         assert_eq!(
             still.graph.edges.len(),
             1,
@@ -872,13 +921,23 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: vec![label],
-            cuts: vec![edge],
+            omits: Omit {
+                vertices: vec![label],
+                edges: Vec::new(),
+                cuts: vec![edge_id],
+            },
             hides: None,
         });
         app.kitty.stage_view(camera, scale, area, cell);
         let tiles = app.moving_scene().unwrap().state;
-        assert_eq!(tiles.layer, Layer::Moving(vec![label], vec![edge]));
+        assert_eq!(
+            tiles.layer,
+            Layer::Moving(Omit {
+                vertices: vec![label],
+                edges: Vec::new(),
+                cuts: vec![edge_id],
+            })
+        );
     }
     #[test]
     fn a_second_group_moves_only_once_a_frame_leaves_it_out() {
@@ -893,8 +952,11 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: vec![first],
-            cuts: Vec::new(),
+            omits: Omit {
+                vertices: vec![first],
+                edges: Vec::new(),
+                cuts: Vec::new(),
+            },
             hides: None,
         });
         app.kitty.stage_view(camera, scale, area, cell);
@@ -911,7 +973,14 @@ mod tests {
         });
         // That frame still draws the second group, so the tiles must not.
         let tiles = app.moving_scene().unwrap().state;
-        assert_eq!(tiles.layer, Layer::Moving(vec![first], Vec::new()));
+        assert_eq!(
+            tiles.layer,
+            Layer::Moving(Omit {
+                vertices: vec![first],
+                edges: Vec::new(),
+                cuts: Vec::new(),
+            })
+        );
     }
     #[test]
     fn pen_ring_hugs_a_dot_instead_of_reaching_its_label() {
@@ -954,32 +1023,33 @@ mod tests {
         assert_eq!(app.edge_start, Some(b));
         // The frame leaves the edge to the pen layer while it unrolls.
         let frame = app.scene().state;
-        assert!(frame.graph.edges.is_empty());
-        assert_eq!(frame.hide_edge, Some(app.graph.edges[0]));
+        let edge_id = app.graph.edges[0].id;
+        assert_eq!(frame.graph.edges, app.graph.edges);
+        assert_eq!(frame.hide_edge, Some(edge_id));
         let pen = app.pen_scene().unwrap().state;
-        assert_eq!(pen.unroll.map(|u| (u.0, u.1)), Some((1, b)));
+        assert_eq!(pen.unroll.map(|u| (u.0, u.1, u.2)), Some((edge_id, 1, b)));
         assert!(app.animate(), "an unroll redraws every frame");
         assert!(app.animation_wait().is_some());
         // Once it ends, the next frame draws the edge itself.
-        app.unroll = app.unroll.map(|(a, b, _)| (a, b, Instant::now() - UNROLL));
+        app.unroll = app
+            .unroll
+            .map(|(id, a, b, _)| (id, a, b, Instant::now() - UNROLL));
         app.scene_dirty = false;
         app.animate();
         assert!(app.unroll.is_none() && app.scene_dirty);
         assert_eq!(app.scene().state.graph.edges.len(), 1);
         // Until that frame arrives, the pen layer keeps drawing the edge.
-        let edge = app.graph.edges[0];
         let (camera, scale, area, cell) =
             (app.camera, app.device_scale(), app.area, app.physical_cell);
         app.kitty.stage_frame(graphics::KittyFrame {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
-            hides: Some(edge),
+            omits: Omit::default(),
+            hides: Some(edge_id),
         });
         app.kitty.stage_view(camera, scale, area, cell);
-        assert_eq!(app.pen_scene().unwrap().state.hide_edge, Some(edge));
+        assert_eq!(app.pen_scene().unwrap().state.hide_edge, Some(edge_id));
         // A double-click takes the edge back, and the animation with it.
         app.edge_start = Some(1);
         app.last_click = None;

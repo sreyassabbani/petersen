@@ -100,12 +100,8 @@ fn render(job: &Job) -> Result<KittyFrame> {
         camera: job.scene.state.camera,
         margin: job.scene.margin,
         omits: match &job.scene.state.layer {
-            Layer::Still(ids, _) => ids.clone(),
-            _ => Vec::new(),
-        },
-        cuts: match &job.scene.state.layer {
-            Layer::Still(_, cuts) => cuts.clone(),
-            _ => Vec::new(),
+            Layer::Still(omit) => omit.clone(),
+            _ => Omit::default(),
         },
         hides: job.scene.state.hide_edge,
     })
@@ -128,8 +124,7 @@ mod tests {
                 upload: id.to_string(),
                 camera: job.scene.state.camera,
                 margin: (0, 0),
-                omits: Vec::new(),
-                cuts: Vec::new(),
+                omits: Omit::default(),
                 hides: None,
             })
         });

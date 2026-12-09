@@ -43,7 +43,7 @@ use std::{
 enum Grab {
     Vertex,
     /// A selected edge: a click selects just it.
-    Edge(Edge),
+    Edge(u64),
     /// Empty canvas inside a multi-selection's box: a click deselects.
     Empty,
 }
@@ -61,6 +61,14 @@ enum Drag {
         /// What was pressed, for a click that never moves.
         grab: Grab,
     },
+    /// Dragging an edge reshapes its quadratic Bezier curve.
+    EdgeCurve {
+        edge_id: u64,
+        original: Graph,
+        t: f64,
+        press: (f64, f64),
+        moved: bool,
+    },
     /// Rubber-band selection in screen coordinates.
     Marquee {
         start: (f64, f64),
@@ -75,11 +83,7 @@ enum Drag {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Selection {
     pub vertices: Vec<u64>,
-    pub edges: Vec<Edge>,
-}
-
-fn same_edge(a: &Edge, b: &Edge) -> bool {
-    (a.a == b.a && a.b == b.b) || (a.a == b.b && a.b == b.a)
+    pub edges: Vec<u64>,
 }
 
 impl Selection {
@@ -89,10 +93,10 @@ impl Selection {
             edges: Vec::new(),
         }
     }
-    pub fn edge(edge: Edge) -> Self {
+    pub fn edge(id: u64) -> Self {
         Self {
             vertices: Vec::new(),
-            edges: vec![edge],
+            edges: vec![id],
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -104,8 +108,8 @@ impl Selection {
     pub fn has_vertex(&self, id: u64) -> bool {
         self.vertices.contains(&id)
     }
-    pub fn has_edge(&self, edge: &Edge) -> bool {
-        self.edges.iter().any(|e| same_edge(e, edge))
+    pub fn has_edge(&self, id: u64) -> bool {
+        self.edges.contains(&id)
     }
     pub fn toggle_vertex(&mut self, id: u64) {
         if self.has_vertex(id) {
@@ -114,11 +118,11 @@ impl Selection {
             self.vertices.push(id);
         }
     }
-    pub fn toggle_edge(&mut self, edge: Edge) {
-        if self.has_edge(&edge) {
-            self.edges.retain(|e| !same_edge(e, &edge));
+    pub fn toggle_edge(&mut self, id: u64) {
+        if self.has_edge(id) {
+            self.edges.retain(|&e| e != id);
         } else {
-            self.edges.push(edge);
+            self.edges.push(id);
         }
     }
     pub fn extend(&mut self, other: Selection) {
@@ -127,17 +131,16 @@ impl Selection {
                 self.vertices.push(id);
             }
         }
-        for edge in other.edges {
-            if !self.has_edge(&edge) {
-                self.edges.push(edge);
+        for id in other.edges {
+            if !self.has_edge(id) {
+                self.edges.push(id);
             }
         }
     }
     /// Drop anything that no longer exists (after undo, delete, ...).
     pub fn retain_existing(&mut self, graph: &Graph) {
         self.vertices.retain(|&id| graph.vertex(id).is_some());
-        self.edges
-            .retain(|edge| graph.edges.iter().any(|e| same_edge(e, edge)));
+        self.edges.retain(|&id| graph.edge(id).is_some());
     }
     pub fn describe(&self) -> String {
         let count =
@@ -159,34 +162,50 @@ struct CanvasState {
     camera: Camera,
     selection: Selection,
     edge_start: Option<u64>,
+    /// Show the midpoint handle on this edge even while it is still straight.
+    edge_handle: Option<u64>,
     /// The edge under the pointer, highlighted faintly.
-    hover_edge: Option<Edge>,
+    hover_edge: Option<u64>,
     size: (u32, u32),
     layer: Layer,
-    /// Turn of the pen's dashed ring ([`canvas::SPIN_STEPS`] per dash), and the edge it is unrolling into: from, to and progress in
+    /// Turn of the pen's dashed ring ([`canvas::SPIN_STEPS`] per dash), and the edge it is unrolling into: edge ID, from, to and progress in
     /// thousandths. Only the Kitty pen layer animates.
     spin: u16,
-    unroll: Option<(u64, u64, u16)>,
+    unroll: Option<(u64, u64, u64, u16)>,
     /// An edge a frame leaves out while it is animated in; the pen layer
     /// draws it until a frame that has it arrives.
-    hide_edge: Option<Edge>,
+    hide_edge: Option<u64>,
 }
 
-/// Which parts of the scene a frame draws. While vertices are dragged or
-/// relabeled on Kitty, one frame holds everything that stays put and the
+/// What a `Layer::Still` frame leaves out and `Layer::Moving` draws as tiles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Omit {
+    pub vertices: Vec<u64>,
+    pub edges: Vec<u64>,
+    pub cuts: Vec<u64>,
+}
+
+impl Omit {
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() && self.edges.is_empty()
+    }
+}
+
+/// Which parts of the scene a frame draws. While vertices or edges are dragged
+/// or relabeled on Kitty, one frame holds everything that stays put and the
 /// changing part is redrawn as small tiles, so each pointer move or keystroke
 /// sends kilobytes instead of a whole canvas.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Layer {
     #[default]
     All,
-    /// Everything except these vertices and their edges, and except these
-    /// other edges, which cross a moving circle or plain label (an overlay
-    /// cannot erase the frame's pixels under it).
-    Still(Vec<u64>, Vec<Edge>),
-    /// Only these vertices, their labels and their edges, and these other
-    /// edges.
-    Moving(Vec<u64>, Vec<Edge>),
+    /// Everything except these vertices (and their edges), these edges, and
+    /// except these other edges, which cross a moving circle or plain label (an
+    /// overlay cannot erase the frame's pixels under it).
+    Still(Omit),
+    /// Only these vertices, their labels and their edges, these edges, and
+    /// these other edges.
+    Moving(Omit),
     /// Only the marks drawn over a Kitty frame: selection highlights, the
     /// edge-start ring and the hovered edge. Clicks that only change these
     /// redraw a few tiles instead of the canvas.
@@ -200,27 +219,35 @@ impl Layer {
     fn shows_vertex(&self, id: u64) -> bool {
         match self {
             Layer::All => true,
-            Layer::Still(ids, _) => !ids.contains(&id),
-            Layer::Moving(ids, _) => ids.contains(&id),
+            Layer::Still(omit) => !omit.vertices.contains(&id),
+            Layer::Moving(omit) => omit.vertices.contains(&id),
             Layer::Decor | Layer::Pen => false,
         }
     }
-    fn cut(cuts: &[Edge], a: u64, b: u64) -> bool {
-        cuts.iter()
-            .any(|e| (e.a, e.b) == (a, b) || (e.a, e.b) == (b, a))
-    }
-    fn shows_edge(&self, a: u64, b: u64) -> bool {
+    fn shows_edge(&self, edge: &Edge) -> bool {
         match self {
             Layer::All => true,
-            Layer::Still(ids, cuts) => {
-                !ids.contains(&a) && !ids.contains(&b) && !Self::cut(cuts, a, b)
+            Layer::Still(omit) => {
+                !omit.vertices.contains(&edge.a)
+                    && !omit.vertices.contains(&edge.b)
+                    && !omit.edges.contains(&edge.id)
+                    && !omit.cuts.contains(&edge.id)
             }
-            Layer::Moving(ids, cuts) => {
-                ids.contains(&a) || ids.contains(&b) || Self::cut(cuts, a, b)
+            Layer::Moving(omit) => {
+                omit.vertices.contains(&edge.a)
+                    || omit.vertices.contains(&edge.b)
+                    || omit.edges.contains(&edge.id)
+                    || omit.cuts.contains(&edge.id)
             }
             Layer::Decor | Layer::Pen => false,
         }
     }
+}
+
+struct EdgeBend {
+    edge_id: u64,
+    original: Graph,
+    moved: bool,
 }
 
 struct App {
@@ -236,16 +263,21 @@ struct App {
     /// The pen: the vertex the next click draws an edge from.
     edge_start: Option<u64>,
     hover: Option<(f64, f64)>,
-    hover_edge: Option<Edge>,
+    hover_edge: Option<u64>,
     drag: Option<Drag>,
+    /// Live midpoint curve-editing started by double-clicking an edge.
+    edge_bend: Option<EdgeBend>,
     /// The last plain vertex click, for double-clicks, and the history
     /// generation of the edge it drew, if any (so a double-click can take
     /// that edge back).
     last_click: Option<(u64, Instant, Option<u64>)>,
+    /// The last plain edge click, for double-clicking an edge to spawn its
+    /// midpoint curve handle.
+    last_edge_click: Option<(u64, Instant)>,
     /// The camera a left-button gesture hit-tests against, fixed at its press.
     gesture_camera: Option<Camera>,
-    /// The pen's ring unrolling into the edge it just drew: from, to, start.
-    unroll: Option<(u64, u64, Instant)>,
+    /// The pen's ring unrolling into the edge it just drew: edge ID, from, to, start.
+    unroll: Option<(u64, u64, u64, Instant)>,
     /// The pen ring's turn in dashes (0..1), how far it has spun up (0..1),
     /// and when that was last advanced.
     spin_pos: f64,
@@ -374,7 +406,9 @@ impl App {
             hover: None,
             hover_edge: None,
             drag: None,
+            edge_bend: None,
             last_click: None,
+            last_edge_click: None,
             gesture_camera: None,
             unroll: None,
             spin_pos: 0.,

@@ -29,8 +29,8 @@ rendered once a pan passes half that margin.
 **Hover.** The hover marker is a separate image behind the graph, so moving
 it sends only a placement command.
 
-**Dragging and typing labels.** Once vertices start
-moving (or their label is being typed), the frame is redrawn once without
+**Dragging, curving edges, and typing labels.** Once vertices or an edge curve
+start moving (or a label is being typed), the frame is redrawn once without
 them and their edges. That part is drawn into 64 px tiles over it, and each
 pointer move or keystroke resends only the tiles whose pixels changed, so a
 step costs tens of kilobytes instead of a full frame. Releasing (or saving

@@ -6,6 +6,32 @@ use std::collections::HashMap;
 const SCROLL_STEP: f64 = 12.;
 const ZOOM_STEP: f64 = 1.08;
 
+fn curve_at_midpoint(
+    a: (f64, f64),
+    b: (f64, f64),
+    mid_new: (f64, f64),
+    zoom: f64,
+) -> Option<(f64, f64)> {
+    let d = (b.0 - a.0, b.1 - a.1);
+    let len2 = d.0 * d.0 + d.1 * d.1;
+    if len2 == 0. {
+        return None;
+    }
+    let off = (mid_new.0 - (a.0 + b.0) * 0.5, mid_new.1 - (a.1 + b.1) * 0.5);
+    let mut u = (off.0 * d.0 + off.1 * d.1) / len2;
+    let mut v = (off.0 * (-d.1) + off.1 * d.0) / len2;
+    // Snap gently to symmetric (u = 0) and straight (0, 0) within ~5 px.
+    let snap = 5. / (zoom * len2.sqrt());
+    if u.abs() <= snap {
+        u = 0.;
+    }
+    if v.abs() <= snap {
+        u = 0.;
+        v = 0.;
+    }
+    Some((u.clamp(-1.5, 1.5), v.clamp(-2.0, 2.0)))
+}
+
 impl App {
     pub(super) fn size(&self) -> (f64, f64) {
         (
@@ -55,12 +81,29 @@ impl App {
     fn hit_vertex_or_label(&self, p: (f64, f64)) -> Option<u64> {
         self.hit(p).or_else(|| self.hit_label(p))
     }
-    fn hit_edge(&self, p: (f64, f64)) -> Option<Edge> {
+    fn hit_edge_at(&self, p: (f64, f64)) -> Option<(u64, f64)> {
         let (w, h) = self.size();
         // Mouse reports are quantized to terminal cells, so allow half a cell
-        // diagonal of slack. Choose the nearest segment, never its extension.
+        // diagonal of slack. Choose the nearest segment/curve, never its extension.
         let tolerance = (self.cell.0.hypot(self.cell.1) / 2. + 1.).max(6.);
         let vertices: HashMap<_, _> = self.graph.vertices.iter().map(|v| (v.id, v)).collect();
+        // If a single edge is selected, give its midpoint handle priority.
+        if self.selection.vertices.is_empty() && self.selection.edges.len() == 1 {
+            if let Some(edge) = self.graph.edge(self.selection.edges[0]) {
+                if let (Some(a), Some(b)) = (vertices.get(&edge.a), vertices.get(&edge.b)) {
+                    let a = self.camera.world_to_screen(a.x, a.y, w, h);
+                    let b = self.camera.world_to_screen(b.x, b.y, w, h);
+                    let mid = if edge.is_curved() {
+                        crate::core::QuadBezier::from_screen(a, b, edge.curve).eval(0.5)
+                    } else {
+                        ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+                    };
+                    if (p.0 - mid.0).hypot(p.1 - mid.1) <= tolerance {
+                        return Some((edge.id, 0.5));
+                    }
+                }
+            }
+        }
         self.graph
             .edges
             .iter()
@@ -69,23 +112,59 @@ impl App {
                 let b = vertices.get(&edge.b)?;
                 let a = self.camera.world_to_screen(a.x, a.y, w, h);
                 let b = self.camera.world_to_screen(b.x, b.y, w, h);
-                let d = (b.0 - a.0, b.1 - a.1);
-                let length_squared = d.0 * d.0 + d.1 * d.1;
-                if length_squared == 0. {
-                    return None;
-                }
-                let t = (((p.0 - a.0) * d.0 + (p.1 - a.1) * d.1) / length_squared).clamp(0., 1.);
-                let distance = (p.0 - a.0 - t * d.0).hypot(p.1 - a.1 - t * d.1);
-                (distance <= tolerance).then_some((distance, *edge))
+                let (distance, t) = if edge.is_curved() {
+                    crate::core::QuadBezier::from_screen(a, b, edge.curve).closest(p)
+                } else {
+                    let d = (b.0 - a.0, b.1 - a.1);
+                    let length_squared = d.0 * d.0 + d.1 * d.1;
+                    if length_squared == 0. {
+                        return None;
+                    }
+                    let t =
+                        (((p.0 - a.0) * d.0 + (p.1 - a.1) * d.1) / length_squared).clamp(0., 1.);
+                    let distance = (p.0 - a.0 - t * d.0).hypot(p.1 - a.1 - t * d.1);
+                    (distance, t)
+                };
+                (distance <= tolerance).then_some((distance, edge.id, t))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, edge)| edge)
+            .map(|(_, id, t)| (id, t))
+    }
+    fn hit_edge(&self, p: (f64, f64)) -> Option<u64> {
+        self.hit_edge_at(p).map(|(id, _)| id)
+    }
+    fn move_edge_bend(&mut self, p: Option<(f64, f64)>) {
+        let Some(p) = p else { return };
+        let (w, h) = self.size();
+        let camera = self.camera;
+        let q = camera.screen_to_world(p.0, p.1, w, h);
+        let Some(bend) = &mut self.edge_bend else {
+            return;
+        };
+        let Some(edge_orig) = bend.original.edge(bend.edge_id) else {
+            return;
+        };
+        let (Some(va), Some(vb)) = (
+            bend.original.vertex(edge_orig.a),
+            bend.original.vertex(edge_orig.b),
+        ) else {
+            return;
+        };
+        if let Some(curve) = curve_at_midpoint((va.x, va.y), (vb.x, vb.y), q, camera.zoom) {
+            if let Some(edge) = self.graph.edge_mut(bend.edge_id) {
+                if edge.curve != curve || curve != (0., 0.) {
+                    bend.moved = true;
+                }
+                edge.curve = curve;
+            }
+        }
     }
     /// The grid point a click at `p` would place a vertex on: not over a
     /// vertex or edge (those clicks select), not on an occupied point, and
     /// not mid-gesture.
     fn placement(&self, p: (f64, f64)) -> Option<(f64, f64)> {
         if self.drag.is_some()
+            || self.edge_bend.is_some()
             || self.hit_vertex_or_label(p).is_some()
             || self.hit_edge(p).is_some()
         {
@@ -102,7 +181,7 @@ impl App {
         });
         // The edge a click would select, unless a vertex wins there.
         self.hover_edge = p
-            .filter(|_| self.drag.is_none())
+            .filter(|_| self.drag.is_none() && self.edge_bend.is_none())
             .filter(|&p| self.hit_vertex_or_label(p).is_none())
             .and_then(|p| self.hit_edge(p));
     }
@@ -159,11 +238,20 @@ impl App {
             }
         }
         match m.kind {
+            MouseEventKind::Moved => {
+                if self.edge_bend.is_some() {
+                    self.on_displayed_camera(|app| app.move_edge_bend(p));
+                }
+            }
             MouseEventKind::Down(MouseButton::Middle | MouseButton::Right) => {
+                if let Some(bend) = self.edge_bend.take() {
+                    self.graph = bend.original;
+                }
                 if let Some(p) = p {
                     self.drag = Some(Drag::Pan(p.0, p.1));
                     self.edge_start = None;
                     self.last_click = None;
+                    self.last_edge_click = None;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -194,7 +282,10 @@ impl App {
             MouseEventKind::Up(button) => {
                 // A different button's release must not finish the active gesture.
                 match (&self.drag, button) {
-                    (Some(Drag::Vertices { .. } | Drag::Marquee { .. }), MouseButton::Left) => {
+                    (
+                        Some(Drag::Vertices { .. } | Drag::EdgeCurve { .. } | Drag::Marquee { .. }),
+                        MouseButton::Left,
+                    ) => {
                         let shown = self
                             .gesture_camera
                             .unwrap_or_else(|| self.displayed_camera());
@@ -237,7 +328,6 @@ impl App {
             }
             MouseEventKind::ScrollLeft => self.camera.x -= SCROLL_STEP / self.camera.zoom,
             MouseEventKind::ScrollRight => self.camera.x += SCROLL_STEP / self.camera.zoom,
-            _ => {}
         }
         // Panning, zooming and edits change what lies beneath the pointer.
         self.on_displayed_camera(|app| app.update_hover(p));
@@ -266,8 +356,31 @@ impl App {
         )
     }
     fn left_down(&mut self, p: (f64, f64), mods: KeyModifiers) {
+        if let Some(bend) = self.edge_bend.take() {
+            if !bend.moved
+                && self
+                    .hit_edge_at(p)
+                    .is_some_and(|(id, _)| id == bend.edge_id)
+            {
+                let t = self.hit_edge_at(p).map_or(0.5, |(_, t)| t);
+                self.selection = Selection::edge(bend.edge_id);
+                self.drag = Some(Drag::EdgeCurve {
+                    edge_id: bend.edge_id,
+                    original: bend.original,
+                    t: t.clamp(0.2, 0.8),
+                    press: p,
+                    moved: false,
+                });
+                return;
+            }
+            if self.graph != bend.original {
+                self.history.checkpoint(&bend.original);
+            }
+            return;
+        }
         let additive = Self::additive(mods);
         if let Some(id) = self.hit_vertex_or_label(p) {
+            self.last_edge_click = None;
             if additive {
                 self.selection.toggle_vertex(id);
                 self.edge_start = None;
@@ -295,24 +408,37 @@ impl App {
                 narrow,
                 grab: Grab::Vertex,
             });
-        } else if let Some(edge) = self.hit_edge(p) {
-            // Grabbing a selected edge moves the selection with it.
-            if !additive && self.selection.has_edge(&edge) {
-                self.grab_selection(p, Grab::Edge(edge));
+        } else if let Some((edge_id, t)) = self.hit_edge_at(p) {
+            // Grabbing a selected edge that is part of a multi-selection moves the group.
+            if !additive && self.selection.has_edge(edge_id) && self.selection.len() > 1 {
+                self.last_edge_click = None;
+                self.grab_selection(p, Grab::Edge(edge_id));
                 return;
             }
             if additive {
-                self.selection.toggle_edge(edge);
+                self.selection.toggle_edge(edge_id);
+                self.edge_start = None;
+                self.last_click = None;
+                self.last_edge_click = None;
+                self.drag = None;
             } else {
-                self.selection = Selection::edge(edge);
+                self.selection = Selection::edge(edge_id);
+                self.edge_start = None;
+                self.last_click = None;
+                self.drag = Some(Drag::EdgeCurve {
+                    edge_id,
+                    original: self.graph.clone(),
+                    t: t.clamp(0.2, 0.8),
+                    press: p,
+                    moved: false,
+                });
             }
-            self.edge_start = None;
-            self.last_click = None;
-            self.drag = None;
         } else if !additive && self.in_selection_box(p) {
+            self.last_edge_click = None;
             // As in other editors, the area of a multi-selection is a handle.
             self.grab_selection(p, Grab::Empty);
         } else {
+            self.last_edge_click = None;
             self.drag = Some(Drag::Marquee {
                 start: p,
                 end: p,
@@ -324,10 +450,12 @@ impl App {
     /// ends of its edges.
     fn selection_group(&self) -> Vec<u64> {
         let mut ids = self.selection.vertices.clone();
-        for e in &self.selection.edges {
-            for id in [e.a, e.b] {
-                if !ids.contains(&id) {
-                    ids.push(id);
+        for &edge_id in &self.selection.edges {
+            if let Some(e) = self.graph.edge(edge_id) {
+                for id in [e.a, e.b] {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
                 }
             }
         }
@@ -359,7 +487,9 @@ impl App {
             .is_some_and(|(lo, hi)| (lo.0..=hi.0).contains(&p.0) && (lo.1..=hi.1).contains(&p.1))
     }
     fn left_drag(&mut self, p: (f64, f64)) {
-        let q = self.world(p);
+        let (w, h) = self.size();
+        let camera = self.camera;
+        let q = camera.screen_to_world(p.0, p.1, w, h);
         match &mut self.drag {
             Some(Drag::Vertices {
                 anchor,
@@ -383,6 +513,45 @@ impl App {
                     }
                     self.edge_start = None;
                     self.last_click = None;
+                }
+            }
+            Some(Drag::EdgeCurve {
+                edge_id,
+                original,
+                t,
+                press,
+                moved,
+            }) => {
+                if *moved || (p.0 - press.0).hypot(p.1 - press.1) > 4. {
+                    *moved = true;
+                    if let Some(edge_orig) = original.edge(*edge_id) {
+                        if let (Some(va), Some(vb)) =
+                            (original.vertex(edge_orig.a), original.vertex(edge_orig.b))
+                        {
+                            let (a, b) = ((va.x, va.y), (vb.x, vb.y));
+                            let d = (b.0 - a.0, b.1 - a.1);
+                            let press_w = camera.screen_to_world(press.0, press.1, w, h);
+                            let delta = (q.0 - press_w.0, q.1 - press_w.1);
+                            let gain = 1. / (4. * *t * (1. - *t));
+                            let mid_orig = (
+                                (a.0 + b.0) * 0.5 + edge_orig.curve.0 * d.0
+                                    - edge_orig.curve.1 * d.1,
+                                (a.1 + b.1) * 0.5
+                                    + edge_orig.curve.0 * d.1
+                                    + edge_orig.curve.1 * d.0,
+                            );
+                            let mid_new =
+                                (mid_orig.0 + delta.0 * gain, mid_orig.1 + delta.1 * gain);
+                            if let Some(curve) = curve_at_midpoint(a, b, mid_new, camera.zoom) {
+                                if let Some(edge) = self.graph.edge_mut(*edge_id) {
+                                    edge.curve = curve;
+                                }
+                            }
+                        }
+                    }
+                    self.edge_start = None;
+                    self.last_click = None;
+                    self.last_edge_click = None;
                 }
             }
             Some(Drag::Marquee { end, .. }) => *end = p,
@@ -421,12 +590,10 @@ impl App {
                     if self.graph != original {
                         self.history.checkpoint(&original);
                     }
-                } else if let Grab::Edge(edge) = grab {
+                } else if let Grab::Edge(edge_id) = grab {
                     // Released elsewhere: a cancelled click changes nothing.
-                    if p.and_then(|p| self.hit_edge(p))
-                        .is_some_and(|e| same_edge(&e, &edge))
-                    {
-                        self.selection = Selection::edge(edge);
+                    if p.and_then(|p| self.hit_edge(p)) == Some(edge_id) {
+                        self.selection = Selection::edge(edge_id);
                         self.edge_start = None;
                         self.last_click = None;
                     }
@@ -447,6 +614,31 @@ impl App {
                     } else {
                         self.click_vertex(anchor);
                     }
+                }
+            }
+            Some(Drag::EdgeCurve {
+                edge_id,
+                original,
+                moved,
+                ..
+            }) => {
+                if moved {
+                    self.last_edge_click = None;
+                    if self.graph != original {
+                        self.history.checkpoint(&original);
+                    }
+                } else if self.last_edge_click.is_some_and(|(old, at)| {
+                    old == edge_id && at.elapsed() < Duration::from_millis(400)
+                }) {
+                    self.last_edge_click = None;
+                    self.selection = Selection::edge(edge_id);
+                    self.edge_bend = Some(EdgeBend {
+                        edge_id,
+                        original: self.graph.clone(),
+                        moved: false,
+                    });
+                } else {
+                    self.last_edge_click = Some((edge_id, Instant::now()));
                 }
             }
             Some(Drag::Marquee {
@@ -502,8 +694,9 @@ impl App {
             return;
         };
         if let Some(from) = pen {
-            self.graph.connect(from, id);
-            self.unroll = Some((from, id, Instant::now()));
+            if let Some(edge_id) = self.graph.connect_edge(from, id) {
+                self.unroll = Some((edge_id, from, id, Instant::now()));
+            }
         }
         self.edge_start = Some(id);
     }
@@ -545,14 +738,14 @@ impl App {
             .edges
             .iter()
             .filter(|e| vertices.contains(&e.a) && vertices.contains(&e.b))
-            .copied()
+            .map(|e| e.id)
             .collect();
         Selection { vertices, edges }
     }
     pub(super) fn select_all(&mut self) {
         self.selection = Selection {
             vertices: self.graph.vertices.iter().map(|v| v.id).collect(),
-            edges: self.graph.edges.clone(),
+            edges: self.graph.edges.iter().map(|e| e.id).collect(),
         };
         self.edge_start = None;
     }
@@ -594,7 +787,7 @@ impl App {
         for (i, &a) in ids.iter().enumerate() {
             for &b in &ids[i + 1..] {
                 if a != b && !present.contains(&(a.min(b), a.max(b))) {
-                    missing.push(Edge { a, b });
+                    missing.push((a, b));
                 }
             }
         }
@@ -603,7 +796,9 @@ impl App {
         }
         self.history.checkpoint(&self.graph);
         let n = missing.len();
-        self.graph.edges.extend(missing);
+        for (a, b) in missing {
+            self.graph.connect_with_curve(a, b, (0.0, 0.0));
+        }
         self.say(match n {
             1 => "Added 1 edge".to_string(),
             n => format!("Added {n} edges, joining every selected pair"),
@@ -629,34 +824,31 @@ impl App {
                 return;
             }
         }
-        let generation = self.history.generation();
         let pen = self.edge_start;
+        let mut drew_edge = None;
         self.edge_start = match pen {
             Some(start) if start == id => None,
             Some(start) => {
-                self.connect(start, id);
+                drew_edge = self.connect(start, id);
                 Some(id)
             }
             None => Some(id),
         };
-        let drew = self.history.generation() != generation;
-        if let (true, Some(start)) = (drew, pen) {
-            self.unroll = Some((start, id, Instant::now()));
+        if let (Some(edge_id), Some(start)) = (drew_edge, pen) {
+            self.unroll = Some((edge_id, start, id, Instant::now()));
         }
-        self.last_click = Some((id, Instant::now(), drew.then(|| self.history.generation())));
+        self.last_click = Some((
+            id,
+            Instant::now(),
+            drew_edge.map(|_| self.history.generation()),
+        ));
     }
-    pub(super) fn connect(&mut self, a: u64, b: u64) {
-        if a != b
-            && self.graph.vertex(a).is_some()
-            && self.graph.vertex(b).is_some()
-            && !self
-                .graph
-                .edges
-                .iter()
-                .any(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))
-        {
+    pub(super) fn connect(&mut self, a: u64, b: u64) -> Option<u64> {
+        if a != b && self.graph.vertex(a).is_some() && self.graph.vertex(b).is_some() {
             self.history.checkpoint(&self.graph);
-            self.graph.connect(a, b);
+            self.graph.connect_edge(a, b)
+        } else {
+            None
         }
     }
     /// Renumber every vertex from 1 and continue numbering new vertices.
@@ -752,7 +944,7 @@ impl App {
         }
         let selection = std::mem::take(&mut self.selection);
         let before = self.graph.clone();
-        self.graph.edges.retain(|e| !selection.has_edge(e));
+        self.graph.edges.retain(|e| !selection.has_edge(e.id));
         for id in selection.vertices {
             self.graph.remove_vertex(id);
         }
@@ -763,8 +955,13 @@ impl App {
         self.last_click = None;
     }
     fn step_history(&mut self, redo: bool) {
-        // Discard an uncommitted drag preview before applying graph history.
-        if let Some(Drag::Vertices { original, .. }) = self.drag.take() {
+        // Discard an uncommitted drag/bend preview before applying graph history.
+        if let Some(bend) = self.edge_bend.take() {
+            self.graph = bend.original;
+        }
+        if let Some(Drag::Vertices { original, .. } | Drag::EdgeCurve { original, .. }) =
+            self.drag.take()
+        {
             self.graph = original;
         }
         if redo {
@@ -774,6 +971,7 @@ impl App {
         }
         self.edge_start = None;
         self.last_click = None;
+        self.last_edge_click = None;
         self.reconcile_selection();
     }
     fn reconcile_selection(&mut self) {
@@ -795,6 +993,11 @@ impl App {
     pub(super) fn toolbar(&mut self, action: super::view::ToolbarAction) {
         use super::view::ToolbarAction;
         self.status.clear();
+        if let Some(bend) = self.edge_bend.take() {
+            if self.graph != bend.original {
+                self.history.checkpoint(&bend.original);
+            }
+        }
         // Viewing and copying leave the pen where it is; edits lift it.
         if !matches!(
             action,
@@ -826,11 +1029,13 @@ impl App {
         }
         self.reconcile_selection();
         self.last_click = None;
+        self.last_edge_click = None;
     }
     pub(super) fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         use super::view::ToolbarAction;
         // A key between two clicks makes them two clicks, not a double-click.
         self.last_click = None;
+        self.last_edge_click = None;
         if let Some(s) = &mut self.editing {
             match code {
                 KeyCode::Esc => {
@@ -858,8 +1063,12 @@ impl App {
             return false;
         }
         if code == KeyCode::Esc {
+            if let Some(bend) = self.edge_bend.take() {
+                self.graph = bend.original;
+                return false;
+            }
             if let Some(drag) = self.drag.take() {
-                if let Drag::Vertices { original, .. } = drag {
+                if let Drag::Vertices { original, .. } | Drag::EdgeCurve { original, .. } = drag {
                     self.graph = original;
                 }
                 self.edge_start = None;
@@ -871,6 +1080,14 @@ impl App {
             // Esc only ever cancels; quitting is q.
             self.selection = Selection::default();
             return false;
+        }
+        if code == KeyCode::Enter {
+            if let Some(bend) = self.edge_bend.take() {
+                if self.graph != bend.original {
+                    self.history.checkpoint(&bend.original);
+                }
+                return false;
+            }
         }
         if code != KeyCode::Char('q') && std::mem::take(&mut self.quit_pending) {
             self.status.clear();
@@ -1048,7 +1265,7 @@ mod tests {
         mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 56, 14);
         assert!(app.drag.is_none());
         assert_eq!(sorted(app.selection.vertices.clone()), vec![1, b]);
-        assert_eq!(app.selection.edges, vec![Edge { a: 1, b }]);
+        assert_eq!(app.selection.edges, vec![app.graph.edges[0].id]);
         assert_eq!(app.graph.vertices.len(), 3);
         // A modifier click toggles membership.
         ctrl_click(&mut app, 40, 6);
@@ -1246,7 +1463,7 @@ mod tests {
         // Adjacent nodes: the midpoint must select their edge, not snap to a
         // node's whole grid cell or accidentally create another vertex.
         click(&mut app, 43, 12);
-        assert_eq!(app.selection, Selection::edge(Edge { a: 1, b }));
+        assert_eq!(app.selection, Selection::edge(app.graph.edges[0].id));
         assert!(app.selection.vertices.is_empty());
         assert!(app.edge_start.is_none());
         assert_eq!(app.graph, original);
@@ -1297,7 +1514,7 @@ mod tests {
         app.camera.zoom = 72.;
         let (w, h) = app.size();
         let middle = app.camera.world_to_screen(1.5, 1., w, h);
-        assert_eq!(app.hit_edge(middle), Some(Edge { a: 1, b }));
+        assert_eq!(app.hit_edge(middle), Some(app.graph.edges[0].id));
         assert!(app.hit_edge((middle.0, middle.1 + 30.)).is_none());
         let beyond = app.camera.world_to_screen(4.5, 3., w, h);
         assert!(app.hit_edge(beyond).is_none());
@@ -1333,17 +1550,26 @@ mod tests {
         // Each empty click places the next vertex, joined to the last.
         click(&mut app, 64, 12);
         let c = app.selection.vertices[0];
-        assert_eq!(app.graph.edges, vec![Edge { a: b, b: c }]);
+        assert_eq!(
+            app.graph.edges,
+            vec![Edge {
+                id: 1,
+                a: b,
+                b: c,
+                curve: (0.0, 0.0)
+            }]
+        );
         assert_eq!(app.edge_start, Some(c));
         // Clicking an existing vertex joins it and moves the pen there.
         app.last_click = None;
         click(&mut app, 40, 12);
         assert_eq!(app.graph.edges.len(), 2);
         assert_eq!(app.edge_start, Some(1));
-        // Going back along an existing edge only moves the pen: no duplicate.
+        // Going back along an existing edge adds a curved parallel edge.
         app.last_click = None;
         click(&mut app, 64, 12);
-        assert_eq!(app.graph.edges.len(), 2);
+        assert_eq!(app.graph.edges.len(), 3);
+        assert!(app.graph.edges[2].is_curved());
         assert_eq!(app.edge_start, Some(c));
         // Clicking the pen's own vertex lifts it; so do Esc and right-click.
         app.last_click = None;
@@ -1363,7 +1589,7 @@ mod tests {
         click(&mut app, 40, 12);
         click(&mut app, 40, 18);
         assert_eq!(app.graph.vertices.len(), 4);
-        assert_eq!(app.graph.edges.len(), 3);
+        assert_eq!(app.graph.edges.len(), 4);
         let steps = app.history.depth();
         app.step_history(false);
         assert_eq!(app.graph, before);
@@ -1566,8 +1792,7 @@ mod tests {
             upload: String::new(),
             camera: shown,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: Omit::default(),
             hides: None,
         });
         app.kitty.stage_view(shown, scale, area, cell);
@@ -1599,8 +1824,7 @@ mod tests {
             upload: String::new(),
             camera,
             margin: (0, 0),
-            omits: Vec::new(),
-            cuts: Vec::new(),
+            omits: Omit::default(),
             hides: None,
         };
         app.kitty.stage_frame(frame(shown));
@@ -1666,7 +1890,7 @@ mod tests {
         // A click on a selected edge selects just that edge.
         select_all(&mut app);
         click(&mut app, 58, 12);
-        assert_eq!(app.selection, Selection::edge(Edge { a: 1, b }));
+        assert_eq!(app.selection, Selection::edge(app.graph.edges[0].id));
     }
 
     #[test]
@@ -1706,7 +1930,7 @@ mod tests {
         app.edge_start = None;
         app.selection = Selection {
             vertices: vec![1],
-            edges: vec![Edge { a: c, b: d }],
+            edges: vec![app.graph.edges[0].id],
         };
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 12);
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 46, 12);
@@ -1793,5 +2017,102 @@ mod tests {
         app.edge_start = Some(1);
         app.key(KeyCode::Char('c'), KeyModifiers::NONE); // one vertex: nothing to connect
         assert_eq!(app.edge_start, Some(1));
+    }
+
+    #[test]
+    fn dragging_an_edge_curves_it_snaps_straight_and_supports_parallel_selection() {
+        // Vertex 1 at (0, 0) -> col 40, row 12; b at (4, 0) -> col 64, row 12.
+        let mut app = app();
+        let b = app.graph.add_vertex(4., 0.);
+        let e1 = app.graph.connect_edge(1, b).unwrap();
+        let original = app.graph.clone();
+        // Drag midpoint upward (col 52, row 12 -> row 9 = +1 world unit).
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 52, 12);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 52, 9);
+        assert!(app.graph.edge(e1).unwrap().is_curved());
+        // Escape cancels an in-progress curve drag.
+        assert!(!app.key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.graph, original);
+        // Completed drag records one undo step and keeps the curve.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 52, 12);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 52, 9);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 52, 9);
+        let curved = app.graph.edge(e1).unwrap().curve;
+        assert_eq!(curved.0, 0.0, "snapped symmetric");
+        assert!((curved.1 - 0.25).abs() < 0.02, "curved upward: {curved:?}");
+        assert!(app.history.undo(&mut app.graph));
+        assert_eq!(app.graph, original);
+        assert!(app.history.redo(&mut app.graph));
+        assert!(app.graph.edge(e1).unwrap().is_curved());
+        // Dragging back near the chord snaps straight.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 52, 9);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 52, 12);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 52, 12);
+        assert_eq!(app.graph.edge(e1).unwrap().curve, (0.0, 0.0));
+        // Connecting again creates a curved parallel edge that can be hit and deleted independently.
+        let e2 = app.graph.connect_edge(1, b).unwrap();
+        assert!(app.graph.edge(e2).unwrap().is_curved());
+        let (w, h) = app.size();
+        let apex = crate::core::QuadBezier::from_screen(
+            app.camera.world_to_screen(0., 0., w, h),
+            app.camera.world_to_screen(4., 0., w, h),
+            app.graph.edge(e2).unwrap().curve,
+        )
+        .eval(0.5);
+        assert_eq!(app.hit_edge(apex), Some(e2));
+        app.selection = Selection::edge(e2);
+        app.key(KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.graph.edges.len(), 1);
+        assert_eq!(app.graph.edges[0].id, e1);
+    }
+
+    #[test]
+    fn double_clicking_an_edge_spawns_midpoint_handle_and_bends_bezier() {
+        let mut app = app();
+        let b = app.graph.add_vertex(4., 0.);
+        let e1 = app.graph.connect_edge(1, b).unwrap();
+        let original = app.graph.clone();
+        // Double-click the midpoint of the straight edge -> enters live midpoint bend mode.
+        click(&mut app, 52, 12);
+        assert!(app.edge_bend.is_none());
+        click(&mut app, 52, 12);
+        assert_eq!(app.selection, Selection::edge(e1));
+        assert_eq!(app.edge_bend.as_ref().map(|bend| bend.edge_id), Some(e1));
+        assert_eq!(
+            app.overlay_scene(app.graph.clone(), Layer::Decor)
+                .state
+                .edge_handle,
+            Some(e1)
+        );
+        // Moving the pointer bends the edge without holding the mouse button; clicking confirms.
+        mouse(&mut app, MouseEventKind::Moved, 52, 9);
+        assert!(app.graph.edge(e1).unwrap().is_curved());
+        assert!(app.hover.is_none());
+        click(&mut app, 52, 9);
+        assert!(app.edge_bend.is_none());
+        assert!(app.graph.edge(e1).unwrap().is_curved());
+        assert_eq!(
+            app.graph.vertices.len(),
+            2,
+            "confirm click placed no vertex"
+        );
+        assert!(app.history.undo(&mut app.graph));
+        assert_eq!(app.graph, original);
+        // Double-clicking again and pressing Esc cancels back to straight.
+        click(&mut app, 52, 12);
+        click(&mut app, 52, 12);
+        mouse(&mut app, MouseEventKind::Moved, 52, 9);
+        assert!(app.graph.edge(e1).unwrap().is_curved());
+        assert!(!app.key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.edge_bend.is_none());
+        assert_eq!(app.graph, original);
+        // Double-clicking to show the handle, then immediately pressing and dragging it also works.
+        click(&mut app, 52, 12);
+        click(&mut app, 52, 12);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 52, 12);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 52, 9);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 52, 9);
+        assert!(app.edge_bend.is_none());
+        assert!(app.graph.edge(e1).unwrap().is_curved());
     }
 }

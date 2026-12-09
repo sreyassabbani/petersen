@@ -33,10 +33,13 @@ fn graph_ir_compiles_with_bundled_helper_in_surrounding_color() {
     graph.add_vertex(0., -1.);
     graph.add_vertex(3., 0.); // isolated vertex
     graph.vertices[0].label = "quotes \" slash \\ $x$ #panic(\"no\")\nλ".into();
+    graph.vertices[1].label = "From $lambda$ to $Delta$".into();
     graph.vertices[1].style = VertexStyle::Circles;
+    graph.vertices[2].label = "$lambda$ − 1 [$x$]".into();
     graph.vertices[2].style = VertexStyle::Plain;
     graph.connect(1, 2);
-    graph.connect(2, 3);
+    graph.connect(1, 2);
+    graph.connect_with_curve(2, 3, (0.15, -0.25));
     let mut dots = graph.clone();
     for vertex in &mut dots.vertices {
         vertex.style = VertexStyle::Dots;
@@ -57,6 +60,8 @@ fn graph_ir_compiles_with_bundled_helper_in_surrounding_color() {
     ] {
         let module = export::export_typst(&graph).unwrap();
         assert!(module.contains("#graph("));
+        assert!(module.contains("[From $lambda$ to $Delta$]"));
+        assert!(module.contains(r#"[$lambda$#text(" − 1 [$x$]")]"#));
         assert!(module.contains("v4: (3, 0, [4])"));
         for (import_name, import) in [("helper", "#import \"graph.typ\": graph")] {
             for (name, color) in [("normal", "#000000"), ("blue", "#007bff")] {

@@ -40,10 +40,154 @@ pub struct Vertex {
     pub style: VertexStyle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edge {
+    pub id: u64,
     pub a: u64,
     pub b: u64,
+    /// Quadratic Bezier midpoint offset `(u, v)` in chord coordinates:
+    /// `M = (A + B)/2 + u*(B - A) + v*(-dy, dx)` in world space.
+    /// `(0.0, 0.0)` is a straight segment.
+    pub curve: (f64, f64),
+}
+
+impl Edge {
+    pub fn is_curved(&self) -> bool {
+        self.curve.0 != 0.0 || self.curve.1 != 0.0
+    }
+    /// Curve coordinates in `(from -> to)` orientation, flipping signs when
+    /// `from == self.b && to == self.a`.
+    pub fn curve_from(&self, from: u64) -> (f64, f64) {
+        if from == self.a {
+            self.curve
+        } else {
+            (-self.curve.0, -self.curve.1)
+        }
+    }
+}
+
+/// Quadratic Bezier curve `B(t) = (1-t)^2 A + 2(1-t)t C + t^2 B`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuadBezier {
+    pub a: (f64, f64),
+    pub c: (f64, f64),
+    pub b: (f64, f64),
+}
+
+impl QuadBezier {
+    pub fn from_world(a: (f64, f64), b: (f64, f64), curve: (f64, f64)) -> Self {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        let c = (
+            mid.0 + 2.0 * (curve.0 * dx - curve.1 * dy),
+            mid.1 + 2.0 * (curve.0 * dy + curve.1 * dx),
+        );
+        Self { a, c, b }
+    }
+
+    pub fn from_screen(a: (f64, f64), b: (f64, f64), curve: (f64, f64)) -> Self {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        // Screen Y points downward, so world perp (-dy, dx) maps to (dy, -dx).
+        let c = (
+            mid.0 + 2.0 * (curve.0 * dx + curve.1 * dy),
+            mid.1 + 2.0 * (curve.0 * dy - curve.1 * dx),
+        );
+        Self { a, c, b }
+    }
+
+    pub fn eval(&self, t: f64) -> (f64, f64) {
+        let u = 1.0 - t;
+        (
+            u * u * self.a.0 + 2.0 * u * t * self.c.0 + t * t * self.b.0,
+            u * u * self.a.1 + 2.0 * u * t * self.c.1 + t * t * self.b.1,
+        )
+    }
+
+    pub fn tangent(&self, t: f64) -> (f64, f64) {
+        let u = 1.0 - t;
+        (
+            2.0 * u * (self.c.0 - self.a.0) + 2.0 * t * (self.b.0 - self.c.0),
+            2.0 * u * (self.c.1 - self.a.1) + 2.0 * t * (self.b.1 - self.c.1),
+        )
+    }
+
+    pub fn sub(&self, t0: f64, t1: f64) -> Self {
+        let (u0, u1) = (1.0 - t0, 1.0 - t1);
+        let (w0, w1, w2) = (u0 * u1, u0 * t1 + t0 * u1, t0 * t1);
+        Self {
+            a: self.eval(t0),
+            c: (
+                w0 * self.a.0 + w1 * self.c.0 + w2 * self.b.0,
+                w0 * self.a.1 + w1 * self.c.1 + w2 * self.b.1,
+            ),
+            b: self.eval(t1),
+        }
+    }
+
+    /// Shortest `(distance, t)` from `p` to the curve.
+    pub fn closest(&self, p: (f64, f64)) -> (f64, f64) {
+        const STEPS: usize = 24;
+        let mut best_d = f64::INFINITY;
+        let mut best_t = 0.0;
+        let mut prev = self.a;
+        for i in 1..=STEPS {
+            let t0 = (i - 1) as f64 / STEPS as f64;
+            let t1 = i as f64 / STEPS as f64;
+            let curr = self.eval(t1);
+            let (dx, dy) = (curr.0 - prev.0, curr.1 - prev.1);
+            let len2 = dx * dx + dy * dy;
+            let local_t = if len2 == 0.0 {
+                0.0
+            } else {
+                (((p.0 - prev.0) * dx + (p.1 - prev.1) * dy) / len2).clamp(0.0, 1.0)
+            };
+            let d = (p.0 - prev.0 - local_t * dx).hypot(p.1 - prev.1 - local_t * dy);
+            if d < best_d {
+                best_d = d;
+                best_t = t0 + local_t * (t1 - t0);
+            }
+            prev = curr;
+        }
+        // Refine around `best_t` via golden-section search.
+        let mut lo = (best_t - 1.0 / STEPS as f64).max(0.0);
+        let mut hi = (best_t + 1.0 / STEPS as f64).min(1.0);
+        let dist_at = |t: f64| {
+            let q = self.eval(t);
+            (p.0 - q.0).hypot(p.1 - q.1)
+        };
+        const PHI: f64 = 0.618_033_988_749_894_9;
+        let mut c_t = hi - PHI * (hi - lo);
+        let mut d_t = lo + PHI * (hi - lo);
+        let mut fc = dist_at(c_t);
+        let mut fd = dist_at(d_t);
+        for _ in 0..8 {
+            if fc < fd {
+                hi = d_t;
+                d_t = c_t;
+                fd = fc;
+                c_t = hi - PHI * (hi - lo);
+                fc = dist_at(c_t);
+            } else {
+                lo = c_t;
+                c_t = d_t;
+                fc = fd;
+                d_t = lo + PHI * (hi - lo);
+                fd = dist_at(d_t);
+            }
+        }
+        let mid_t = 0.5 * (lo + hi);
+        let mid_d = dist_at(mid_t);
+        if mid_d < best_d {
+            (mid_d, mid_t)
+        } else {
+            (best_d, best_t)
+        }
+    }
+
+    pub fn distance(&self, p: (f64, f64)) -> f64 {
+        self.closest(p).0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +195,7 @@ pub struct Graph {
     pub vertices: Vec<Vertex>,
     pub edges: Vec<Edge>,
     pub next_id: u64,
+    pub next_edge_id: u64,
     /// Label for the next numbered vertex; independent of IDs so labeling
     /// can restart at 1 without disturbing stable references.
     pub next_label: u64,
@@ -62,6 +207,7 @@ impl Default for Graph {
             vertices: Vec::new(),
             edges: Vec::new(),
             next_id: 1,
+            next_edge_id: 1,
             next_label: 1,
         }
     }
@@ -121,18 +267,66 @@ impl Graph {
     }
 
     pub fn connect(&mut self, a: u64, b: u64) -> bool {
+        self.connect_edge(a, b).is_some()
+    }
+
+    /// Connect `a` and `b`. If an edge already exists between them, pick a
+    /// non-overlapping symmetric curve offset for the new parallel edge.
+    pub fn connect_edge(&mut self, a: u64, b: u64) -> Option<u64> {
+        if a == b || self.vertex(a).is_none() || self.vertex(b).is_none() {
+            return None;
+        }
+        let existing: Vec<(f64, f64)> = self
+            .edges
+            .iter()
+            .filter(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))
+            .map(|e| e.curve_from(a))
+            .collect();
+        let curve = if existing.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let mut v = 0.0;
+            for step in 0.. {
+                let candidates = if step == 0 {
+                    vec![0.0]
+                } else {
+                    let offset = 0.2 + 0.16 * (step - 1) as f64;
+                    vec![offset, -offset]
+                };
+                if let Some(pick) = candidates
+                    .into_iter()
+                    .find(|&cand| existing.iter().all(|&(_, ev)| (ev - cand).abs() >= 0.10))
+                {
+                    v = pick;
+                    break;
+                }
+            }
+            (0.0, v)
+        };
+        self.connect_with_curve(a, b, curve)
+    }
+
+    pub fn connect_with_curve(&mut self, a: u64, b: u64, curve: (f64, f64)) -> Option<u64> {
         if a == b
             || self.vertex(a).is_none()
             || self.vertex(b).is_none()
-            || self
-                .edges
-                .iter()
-                .any(|edge| (edge.a == a && edge.b == b) || (edge.a == b && edge.b == a))
+            || !curve.0.is_finite()
+            || !curve.1.is_finite()
         {
-            return false;
+            return None;
         }
-        self.edges.push(Edge { a, b });
-        true
+        let id = self.next_edge_id;
+        self.next_edge_id = id.checked_add(1).expect("edge ID space exhausted");
+        self.edges.push(Edge { id, a, b, curve });
+        Some(id)
+    }
+
+    pub fn edge(&self, id: u64) -> Option<&Edge> {
+        self.edges.iter().find(|edge| edge.id == id)
+    }
+
+    pub fn edge_mut(&mut self, id: u64) -> Option<&mut Edge> {
+        self.edges.iter_mut().find(|edge| edge.id == id)
     }
 
     pub fn move_vertex(&mut self, id: u64, x: f64, y: f64) -> bool {
@@ -204,13 +398,22 @@ impl Graph {
         if self.next_id == 0 || self.next_id == u64::MAX {
             return Err("next_id must leave room for another vertex".into());
         }
-        let mut edges = HashSet::new();
+        if self.next_edge_id == 0 || self.next_edge_id == u64::MAX {
+            return Err("next_edge_id must leave room for another edge".into());
+        }
+        let mut edge_ids = HashSet::new();
         for edge in &self.edges {
+            if edge.id == 0 || !edge_ids.insert(edge.id) {
+                return Err("edge IDs must be unique and nonzero".into());
+            }
+            if edge.id >= self.next_edge_id {
+                return Err("next_edge_id must exceed every edge ID".into());
+            }
             if edge.a == edge.b || !ids.contains(&edge.a) || !ids.contains(&edge.b) {
                 return Err("edges must join two existing distinct vertices".into());
             }
-            if !edges.insert((edge.a.min(edge.b), edge.a.max(edge.b))) {
-                return Err("duplicate edges are not allowed".into());
+            if !edge.curve.0.is_finite() || !edge.curve.1.is_finite() {
+                return Err("edge curve must be finite".into());
             }
         }
         Ok(())
@@ -387,8 +590,7 @@ pub const COMPASS: [(&str, (f64, f64)); 8] = [
     ("nw", (-1., 1.)),
 ];
 
-/// `typst/graph.typ` defaults in coordinate units: (radius + label-gap) / unit
-/// and (label-gap + 4pt) / unit with unit = 12mm.
+/// Typst's default unit and the distances used to rank compass directions.
 pub const UNIT_PT: f64 = 12. * 72. / 25.4;
 pub const LABEL_REACH: f64 = 8.8 / UNIT_PT;
 pub const LABEL_CAP: f64 = 11. / UNIT_PT;
@@ -405,8 +607,8 @@ fn segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 }
 
 impl Graph {
-    /// Index into [`COMPASS`] for every vertex's label. Mirrors the automatic
-    /// placement in `typst/graph.typ` so the editor previews the compiled PDF.
+    /// Preferred index into [`COMPASS`] for each vertex. The terminal and
+    /// `typst/graph.typ` try these directions first when placing measured labels.
     pub fn label_directions(&self, reach: f64, cap: f64) -> HashMap<u64, usize> {
         let vs = &self.vertices;
         if vs.is_empty() {
@@ -421,7 +623,11 @@ impl Graph {
             return vs.iter().map(|v| (v.id, 0)).collect(); // a single row: all north
         }
         let at: HashMap<u64, (f64, f64)> = vs.iter().map(|v| (v.id, (v.x, v.y))).collect();
-        let segments: Vec<_> = self.edges.iter().map(|e| (at[&e.a], at[&e.b])).collect();
+        let curves: Vec<_> = self
+            .edges
+            .iter()
+            .map(|e| (at[&e.a], at[&e.b], e.curve))
+            .collect();
         let mut first = Vec::with_capacity(vs.len());
         let mut clear = Vec::with_capacity(vs.len());
         for v in vs {
@@ -433,8 +639,13 @@ impl Graph {
                 let len = d.0.hypot(d.1);
                 let spot = (v.x + d.0 / len * reach, v.y + d.1 / len * reach);
                 let mut c = cap;
-                for &(a, b) in &segments {
-                    c = c.min(segment_distance(spot, a, b));
+                for &(a, b, curve) in &curves {
+                    let dist = if curve == (0.0, 0.0) {
+                        segment_distance(spot, a, b)
+                    } else {
+                        QuadBezier::from_world(a, b, curve).distance(spot)
+                    };
+                    c = c.min(dist);
                 }
                 for u in vs.iter().filter(|u| u.id != v.id) {
                     c = c.min((spot.0 - u.x).hypot(spot.1 - u.y));
@@ -505,12 +716,25 @@ mod tests {
         let a = graph.add_vertex(0.0, 0.0);
         let b = graph.add_vertex(1.0, 0.0);
         assert!(graph.connect(a, b));
-        assert!(!graph.connect(b, a));
+        assert!(graph.connect(b, a));
+        assert!(graph.connect(a, b));
+        assert_eq!(graph.edges.len(), 3);
+        assert_eq!(graph.edges[0].curve, (0.0, 0.0));
+        assert!(graph.edges[1].is_curved());
+        assert!(graph.edges[2].is_curved());
+        // Parallel edges take opposite/distinct lanes.
+        assert!((graph.edges[1].curve_from(a).1 - graph.edges[2].curve_from(a).1).abs() > 0.2);
         assert!(!graph.connect(a, a));
         assert!(!graph.connect(a, 99));
         assert!(!graph.move_vertex(b, 0.0, 0.0));
         assert!(graph.validate().is_ok());
-        graph.edges.push(Edge { a: b, b: a });
+        // Duplicate edge IDs fail validation.
+        graph.edges.push(Edge {
+            id: 1,
+            a: b,
+            b: a,
+            curve: (0.0, 0.0),
+        });
         assert!(graph.validate().is_err());
     }
     #[test]
@@ -521,9 +745,17 @@ mod tests {
         let c = graph.add_vertex(2.0, 0.0);
         graph.connect(a, b);
         graph.connect(b, c);
-        graph.connect(a, c);
+        let kept = graph.connect_edge(a, c).unwrap();
         graph.remove_vertex(b);
-        assert_eq!(graph.edges, vec![Edge { a, b: c }]);
+        assert_eq!(
+            graph.edges,
+            vec![Edge {
+                id: kept,
+                a,
+                b: c,
+                curve: (0.0, 0.0)
+            }]
+        );
         assert!(graph.validate().is_ok());
     }
     #[test]

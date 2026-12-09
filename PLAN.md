@@ -12,20 +12,25 @@ vertex. Click two vertices to connect. Drag vertices to move continuously, snap
 on release, and reject occupied destinations. Right/middle-drag pans. Selected
 vertices expose label/style/delete actions in the same toolbar row. Double-click
 cycles dot/circle/plain styles. Keyboard shortcuts supplement mouse actions.
-Click near an edge segment to select it; highlight the selected edge and remove
-it with Backspace/Delete. Use endpoint IDs for edge selection, never a mutable
-vector index. Prefer vertex hits near endpoints and select the nearest edge
-within a terminal-cell-sized tolerance. Escape deselects an edge.
+Click near an edge to select it; highlight the selected edge and remove
+it with Backspace/Delete. Drag an edge (or double-click it to spawn and move
+its midpoint handle) to curve it as a quadratic Bezier; dragging near straight
+or symmetric snaps cleanly. Use stable edge IDs for edge selection, never a
+mutable vector index. Prefer vertex hits near endpoints and select the nearest
+edge within a terminal-cell-sized tolerance. Escape deselects an edge or
+cancels an active curve edit.
 
 Undo uses Cmd-Z/Ctrl-Z/`u`; redo uses Cmd-Shift-Z/Ctrl-Shift-Z/Ctrl-Y/Ctrl-R/`U`.
 Keyboard and toolbar history share the same path, clearing unfinished connection
 gestures and invalid selections. Text fields keep editing keys local. Enable
 enhanced keyboard reporting for Cmd modifiers and restore it on exit.
 
-Stable vertex IDs are separate from labels. Reject loops and duplicate edges;
-deleting a vertex removes incident edges. A completed drag is one undo step;
-Escape cancels it. Camera changes never change graph coordinates. Use the same
-camera transform for drawing and hit testing. Labels remain literal text.
+Stable vertex and edge IDs are separate from labels. Reject self-loops;
+drawing another edge between already-connected vertices adds a curved parallel
+edge; deleting a vertex removes incident edges. A completed drag is one undo
+step; Escape cancels it. Camera changes never change graph coordinates. Use the
+same camera transform for drawing and hit testing. Labels support inline Greek
+inserts like `$lambda$` and preserve their source in Typst export.
 
 ## Rendering
 

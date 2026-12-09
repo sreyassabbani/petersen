@@ -107,11 +107,25 @@ impl App {
             }
             Event::Mouse(m) => {
                 let previous = (self.hover, self.hover_edge, self.toolbar_hover);
+                let prev_bend = self
+                    .edge_bend
+                    .as_ref()
+                    .map(|b| (b.moved, self.graph.edge(b.edge_id).map(|e| e.curve)));
                 self.mouse(m);
+                let now_bend = self
+                    .edge_bend
+                    .as_ref()
+                    .map(|b| (b.moved, self.graph.edge(b.edge_id).map(|e| e.curve)));
                 if m.kind == MouseEventKind::Moved
                     && previous == (self.hover, self.hover_edge, self.toolbar_hover)
+                    && prev_bend == now_bend
                 {
                     return false;
+                }
+                if prev_bend.is_some() != now_bend.is_some()
+                    || prev_bend.map(|b| b.0) != now_bend.map(|b| b.0)
+                {
+                    self.scene_dirty = true;
                 }
             }
             Event::Resize(..) => {

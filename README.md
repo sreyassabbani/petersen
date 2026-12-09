@@ -20,4 +20,6 @@ Use a terminal with Kitty graphics, such as Ghostty, Kitty, or Rex. Copy uses th
 2. Put [`graph.typ`](typst/graph.typ) next to your Typst file and add `#import "graph.typ": graph`.
 3. Click **Copy** or press Ctrl+C, then paste the figure into your Typst file. Copy before quitting. Each launch starts with a blank canvas.
 
+In the label field, type `Set $lambda$` to see **Set λ** on the canvas. Copy keeps `$lambda$` as editable Typst math. Inserts accept a single standard Greek name, such as `$alpha$`, `$Delta$`, or `$omega$`. Other dollar-delimited text stays literal. Clear the field to remove the label.
+
 Run `typst compile typst/example.typ` from the repository to try a [complete example](typst/example.typ).
